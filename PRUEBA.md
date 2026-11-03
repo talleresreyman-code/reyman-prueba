@@ -33,7 +33,7 @@ prueba.talleresreyman.es {
 
 1. Copia `oficina2/importar_gemicar_prueba.ps1` a una carpeta del PC donde está la base de datos.
 2. En esa carpeta crea `clave_prueba.txt` con la clave del importador (solo la clave, una línea).
-3. Prueba con 200 filas por tabla:
+3. Prueba con datos recientes (todos los clientes y vehículos; las últimas 300 OT y 200 documentos de cada tipo):
 
 ```
 powershell -ExecutionPolicy Bypass -File .\importar_gemicar_prueba.ps1 -Prueba

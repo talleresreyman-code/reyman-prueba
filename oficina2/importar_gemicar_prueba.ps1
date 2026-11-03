@@ -1,16 +1,17 @@
-<#
+﻿<#
   App Reyman · PRUEBA — carga de datos de GemiCar
   ------------------------------------------------
-  Lee la copia de GemiCar (SOLO LECTURA: únicamente consultas SELECT) y envía los datos a la App de prueba
-  (/api/ingest/gestion/<tabla>) en bloques de 2.000 filas. Se puede repetir las veces que haga falta: lo que ya
-  existe se actualiza, no se duplica.
+  Lee GemiCar (SOLO LECTURA: únicamente consultas SELECT, sin bloqueos) y envía los datos a la App de prueba
+  (/api/ingest/gestion/<tabla>) en bloques de 2.000 filas, leyendo fila a fila (poca memoria).
+  Se puede repetir las veces que haga falta: lo que ya existe se actualiza, no se duplica, y en la carga
+  completa se quita de la app lo que se haya borrado en GemiCar (líneas, documentos, propietarios, trabajos, citas).
 
   Uso (PowerShell, en el PC donde está la base de datos):
-    powershell -ExecutionPolicy Bypass -File .\importar_gemicar_prueba.ps1 -Prueba      # 200 filas por tabla, para comprobar
-    powershell -ExecutionPolicy Bypass -File .\importar_gemicar_prueba.ps1              # carga completa
+    powershell -ExecutionPolicy Bypass -File .\importar_gemicar_prueba.ps1 -Prueba     # datos recientes, para comprobar
+    powershell -ExecutionPolicy Bypass -File .\importar_gemicar_prueba.ps1             # carga completa
     powershell -ExecutionPolicy Bypass -File .\importar_gemicar_prueba.ps1 -Solo ot,trabajos
 
-  La clave de la app (la que da deploy/instalar.sh, «importador») se guarda en un fichero clave_prueba.txt
+  La clave de la app (la que da deploy/instalar.sh, «importador») va en un fichero clave_prueba.txt
   junto a este script, para no escribirla en la consola.
 #>
 param(
@@ -19,11 +20,14 @@ param(
   [string]$Url = 'https://prueba.talleresreyman.es',
   [string]$FicheroClave = (Join-Path $PSScriptRoot 'clave_prueba.txt'),
   [string[]]$Solo = @(),
-  [int]$Bloque = 2000,
+  [ValidateRange(1, 5000)][int]$Bloque = 2000,
   [switch]$Prueba
 )
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+# Con -File, «-Solo ot,trabajos» llega como un único texto: se separa por comas
+$Solo = @($Solo | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+$Url = $Url.TrimEnd('/')
 
 if (-not (Test-Path $FicheroClave)) { throw "No encuentro $FicheroClave. Crea ese fichero con la clave «importador» de la App de prueba." }
 $Clave = (Get-Content $FicheroClave -Raw).Trim()
@@ -63,7 +67,7 @@ SELECT V.idVehiculo AS id, V.Matricula AS matricula, V.Bastidor AS bastidor, V.M
 FROM Vehiculos V LEFT JOIN TiposCombustible TC ON TC.idTipoCombustible = V.idTipoCombustible
 "@ },
   @{ n='propietarios'; sql="SELECT idVehiculoClientes AS id, idVehiculo AS vehiculo, idCliente AS cliente, Baja AS baja FROM VehiculosClientes" },
-  @{ n='ot'; sql=@"
+  @{ prueba="O.idOT IN (SELECT TOP 300 idOT FROM OT ORDER BY idOT DESC)"; n='ot'; sql=@"
 SELECT O.idOT AS id, O.Serie AS serie, O.NumOrden AS numero, O.idCliente AS cliente, O.idVehiculo AS vehiculo,
   CONVERT(varchar(19), O.FechaEntrada, 126) AS fecha_entrada, CONVERT(varchar(19), O.FechaPrevistaEntrega, 126) AS fecha_prevista,
   CONVERT(varchar(19), O.FechaReparacion, 126) AS fecha_reparacion, O.Km AS km, O.Deposito AS deposito, O.Averias AS averias,
@@ -71,13 +75,13 @@ SELECT O.idOT AS id, O.Serie AS serie, O.NumOrden AS numero, O.idCliente AS clie
   M.Nombre AS aseguradora, O.Movil AS movil
 FROM OT O LEFT JOIN Mutuas M ON M.idMutua = O.idMutua
 "@ },
-  @{ n='trabajos'; sql=@"
+  @{ prueba="T.idOt IN (SELECT TOP 300 idOT FROM OT ORDER BY idOT DESC)"; n='trabajos'; sql=@"
 SELECT T.idManoObra AS id, T.idOt AS ot, ISNULL(NULLIF(T.descripcionTrabajo,''), TR.Descripcion) AS descripcion,
   CASE WHEN T.HorasEstipuladas IS NULL THEN NULL ELSE DATEPART(hour, T.HorasEstipuladas) * 60 + DATEPART(minute, T.HorasEstipuladas) END AS minutos_previstos,
   T.MinutosFacturados AS minutos_facturados, OP.Nombre AS operario, T.Estado AS estado
 FROM TrabajosOT T LEFT JOIN Trabajos TR ON TR.idTrabajo = T.idTrabajo LEFT JOIN Operarios OP ON OP.idOperario = T.idOperarioAsignado
 "@ },
-  @{ n='articulos'; sql=@"
+  @{ prueba="A.idArticulo IN (SELECT TOP 500 idArticulo FROM Articulo ORDER BY FechaUltimaVenta DESC)"; n='articulos'; sql=@"
 SELECT A.idArticulo AS id, A.CodigoArticulo AS codigo, A.Descripcion AS descripcion, RTRIM(TA.Codigo) AS tipo_articulo, F.Descripcion AS familia,
   A.PVP1 AS pvp, A.PrecioMedioEntrada AS pme, I.Iva AS iva, S.stock AS stock, A.ControlStock AS control_stock,
   CONVERT(varchar(10), A.FechaUltimaVenta, 23) AS ultima_venta
@@ -85,28 +89,28 @@ FROM Articulo A LEFT JOIN TiposArticulos TA ON TA.idTipo = A.idTipoArticulo LEFT
   LEFT JOIN Iva I ON I.idIva = A.IVA
   LEFT JOIN (SELECT idArticulo, SUM(Stock) AS stock FROM StockAlmacen GROUP BY idArticulo) S ON S.idArticulo = A.idArticulo
 "@ },
-  @{ n='documentos'; tipo='P'; sql=@"
+  @{ prueba="X.IdPresupuesto IN (SELECT TOP 200 IdPresupuesto FROM Presupuestos ORDER BY IdPresupuesto DESC)"; n='documentos'; tipo='P'; sql=@"
 SELECT X.IdPresupuesto AS id, 'PRE' AS serie, X.NumPresupuesto AS numero, CONVERT(varchar(10), X.FechaPresupuesto, 23) AS fecha,
   NULL AS presupuesto, X.Estado AS estado, X.Aceptado AS aceptado, X.TFactura AS total, 0 AS rectificativa,
 $DOC_TOT
 FROM Presupuestos X LEFT JOIN FormaPago FP ON FP.idFormaPago = X.idFormaPago
 "@ },
-  @{ n='lineas'; tipo='P'; sql="SELECT $LIN, L.idPresupuesto AS doc, NULL AS albaran FROM LPresupuestos L LEFT JOIN Iva I ON I.idIva = L.TipoIva" },
-  @{ n='documentos'; tipo='A'; sql=@"
+  @{ prueba="L.idPresupuesto IN (SELECT TOP 200 IdPresupuesto FROM Presupuestos ORDER BY IdPresupuesto DESC)"; n='lineas'; tipo='P'; sql="SELECT $LIN, L.idPresupuesto AS doc, NULL AS albaran FROM LPresupuestos L LEFT JOIN Iva I ON I.idIva = L.TipoIva" },
+  @{ prueba="X.IdAlbaran IN (SELECT TOP 200 IdAlbaran FROM Albaranes ORDER BY IdAlbaran DESC)"; n='documentos'; tipo='A'; sql=@"
 SELECT X.IdAlbaran AS id, X.Serie AS serie, X.NumAlbaran AS numero, CONVERT(varchar(10), X.FechaAlbaran, 23) AS fecha,
   X.idPresupuesto AS presupuesto, X.Estado AS estado, X.AlbaranAceptado AS aceptado, X.TAlbaran AS total, 0 AS rectificativa,
 $DOC_TOT
 FROM Albaranes X LEFT JOIN FormaPago FP ON FP.idFormaPago = X.idFormaPago
 "@ },
-  @{ n='lineas'; tipo='A'; sql="SELECT $LIN, L.idAlbaran AS doc, NULL AS albaran FROM LAlbaranes L LEFT JOIN Iva I ON I.idIva = L.TipoIva" },
-  @{ n='documentos'; tipo='F'; sql=@"
+  @{ prueba="L.idAlbaran IN (SELECT TOP 200 IdAlbaran FROM Albaranes ORDER BY IdAlbaran DESC)"; n='lineas'; tipo='A'; sql="SELECT $LIN, L.idAlbaran AS doc, NULL AS albaran FROM LAlbaranes L LEFT JOIN Iva I ON I.idIva = L.TipoIva" },
+  @{ prueba="X.IdFactura IN (SELECT TOP 200 IdFactura FROM Facturas ORDER BY IdFactura DESC)"; n='documentos'; tipo='F'; sql=@"
 SELECT X.IdFactura AS id, X.Serie AS serie, X.NumFactura AS numero, CONVERT(varchar(10), X.FechaFactura, 23) AS fecha,
   NULL AS presupuesto, X.Estado AS estado, 0 AS aceptado, X.TFactura AS total,
   CASE WHEN ISNULL(X.IdTipoFacturaRectificativa,0) > 0 OR X.Serie IN ('FR','03') THEN 1 ELSE 0 END AS rectificativa,
 $DOC_TOT
 FROM Facturas X LEFT JOIN FormaPago FP ON FP.idFormaPago = X.idFormaPago
 "@ },
-  @{ n='lineas'; tipo='F'; sql="SELECT $LIN, L.idFactura AS doc, L.idAlbaran AS albaran FROM LFacturas L LEFT JOIN Iva I ON I.idIva = L.TipoIva" },
+  @{ prueba="L.idFactura IN (SELECT TOP 200 IdFactura FROM Facturas ORDER BY IdFactura DESC)"; n='lineas'; tipo='F'; sql="SELECT $LIN, L.idFactura AS doc, L.idAlbaran AS albaran FROM LFacturas L LEFT JOIN Iva I ON I.idIva = L.TipoIva" },
   @{ n='citas'; sql=@"
 SELECT P.idProgramacionVehiculos AS id, CONVERT(varchar(19), P.FechaReservada, 126) AS fecha, P.idCliente AS cliente, P.idVehiculo AS vehiculo,
   P.IDOT AS ot, P.NombreCliente AS nombre, ISNULL(NULLIF(P.TelefonoMovil,''), P.Telefono) AS telefono, P.Matricula AS matricula,
@@ -115,71 +119,86 @@ FROM ProgramacionVehiculos P
 "@ }
 )
 
-function Leer([string]$sql) {
-  $cn = New-Object System.Data.SqlClient.SqlConnection("Server=$Servidor;Database=$Base;Integrated Security=True;ApplicationIntent=ReadOnly;TrustServerCertificate=True")
-  $cn.Open()
-  try {
-    $cmd = $cn.CreateCommand(); $cmd.CommandTimeout = 600
-    # Nivel de aislamiento sin bloqueos: nunca frena a GemiCar
-    $cmd.CommandText = "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED; " + $sql
-    $da = New-Object System.Data.SqlClient.SqlDataAdapter($cmd)
-    $t = New-Object System.Data.DataTable
-    [void]$da.Fill($t)
-    return ,$t
-  } finally { $cn.Close() }
-}
 
-function AFilas($t, [int]$desde, [int]$hasta) {
-  $cols = @($t.Columns | ForEach-Object { $_.ColumnName })
-  $out = New-Object System.Collections.ArrayList
-  for ($i = $desde; $i -lt $hasta; $i++) {
-    $r = $t.Rows[$i]; $o = [ordered]@{}
-    foreach ($c in $cols) {
-      $v = $r[$c]
-      if ($v -is [System.DBNull]) { $v = $null }
-      elseif ($v -is [string]) { $v = $v.Replace([string][char]0, '') }
-      elseif ($v -is [bool]) { $v = [int]$v }
-      $o[$c] = $v
-    }
-    [void]$out.Add([pscustomobject]$o)
-  }
-  return ,$out
-}
+# Tablas en las que, tras la carga completa, se quitan de la app los registros borrados en GemiCar
+$SINCRONIZAR = @('propietarios', 'trabajos', 'documentos', 'lineas', 'citas')
 
-function Enviar([string]$tabla, [string]$tipo, $filas) {
-  $u = "$Url/api/ingest/gestion/$tabla" + $(if ($tipo) { "?tipo=$tipo" } else { '' })
-  $json = ConvertTo-Json -InputObject @{ filas = $filas } -Depth 4 -Compress
+function Enviar([string]$ruta, $cuerpo) {
+  $json = ConvertTo-Json -InputObject $cuerpo -Depth 4 -Compress
   $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
-  for ($intento = 1; $intento -le 3; $intento++) {
+  for ($intento = 1; $intento -le 4; $intento++) {
     try {
-      return Invoke-RestMethod -Method Post -Uri $u -Headers @{ 'x-api-key' = $Clave } -ContentType 'application/json; charset=utf-8' -Body $bytes -TimeoutSec 300
+      return Invoke-RestMethod -Method Post -Uri "$Url$ruta" -Headers @{ 'x-api-key' = $Clave } -ContentType 'application/json; charset=utf-8' -Body $bytes -TimeoutSec 300
     } catch {
-      if ($intento -eq 3) { throw }
-      Write-Host "   reintento ${intento}: $($_.Exception.Message)" -ForegroundColor Yellow
-      Start-Sleep -Seconds (5 * $intento)
+      $codigo = 0
+      if ($_.Exception.Response) { $codigo = [int]$_.Exception.Response.StatusCode }
+      $detalle = if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $_.ErrorDetails.Message } else { $_.Exception.Message }
+      # Solo se reintenta si no hubo respuesta o el servidor estaba reiniciando (502/503/504); el resto fallaría igual
+      if ($intento -eq 4 -or ($codigo -ne 0 -and $codigo -notin 502, 503, 504)) { throw "Error $codigo en $ruta : $detalle" }
+      Write-Host ("   reintento {0} ({1})" -f $intento, $detalle) -ForegroundColor Yellow
+      Start-Sleep -Seconds (10 * $intento)
     }
   }
 }
 
+$cadena = "Server=$Servidor;Database=$Base;Integrated Security=True;ApplicationIntent=ReadOnly;TrustServerCertificate=True"
 $inicio = Get-Date
 Write-Host "Carga de GemiCar ($Servidor / $Base) -> $Url" -ForegroundColor Cyan
-if ($Prueba) { Write-Host "Modo prueba: 200 filas por tabla" -ForegroundColor Yellow }
+if ($Prueba) { Write-Host 'Modo prueba: clientes y vehículos completos; solo las últimas OT, documentos y artículos. No se borra nada.' -ForegroundColor Yellow }
+$errores = 0
 foreach ($p in $PASOS) {
-  $nombre = $p.n + $(if ($p.tipo) { ":" + $p.tipo } else { '' })
+  $nombre = $p.n + $(if ($p.tipo) { ':' + $p.tipo } else { '' })
   if ($Solo.Count -and -not ($Solo -contains $p.n -or $Solo -contains $nombre)) { continue }
   $sql = $p.sql
-  if ($Prueba) { $sql = $sql -replace '^\s*SELECT', 'SELECT TOP 200' }
-  $t0 = Get-Date
-  $t = Leer $sql
-  $n = $t.Rows.Count; $guardadas = 0; $sin = 0
-  for ($i = 0; $i -lt $n; $i += $Bloque) {
-    $filas = AFilas $t $i ([Math]::Min($i + $Bloque, $n))
-    $r = Enviar $p.n $p.tipo $filas
-    $guardadas += $r.guardadas; $sin += $r.sinEnlace
-    Write-Progress -Activity $nombre -Status "$([Math]::Min($i + $Bloque, $n)) de $n" -PercentComplete ([Math]::Min(100, 100 * ($i + $Bloque) / [Math]::Max(1, $n)))
-  }
-  Write-Progress -Activity $nombre -Completed
-  $seg = [Math]::Round(((Get-Date) - $t0).TotalSeconds)
-  Write-Host ("{0,-22} {1,8} leidas  {2,8} guardadas  {3,6} sin enlace  {4,4} s" -f $nombre, $n, $guardadas, $sin, $seg)
+  if ($Prueba -and $p.prueba) { $sql = $sql + "`nWHERE " + $p.prueba }
+  $ruta = "/api/ingest/gestion/$($p.n)" + $(if ($p.tipo) { "?tipo=$($p.tipo)" } else { '' })
+  $t0 = Get-Date; $n = 0; $guardadas = 0; $sin = 0
+  $ids = New-Object 'System.Collections.Generic.List[int]'
+  $cn = New-Object System.Data.SqlClient.SqlConnection($cadena)
+  try {
+    $cn.Open()
+    $cmd = $cn.CreateCommand(); $cmd.CommandTimeout = 900
+    # Lectura sin bloqueos: nunca frena a GemiCar
+    $cmd.CommandText = "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED; " + $sql
+    $rd = $cmd.ExecuteReader()
+    $cols = @(for ($i = 0; $i -lt $rd.FieldCount; $i++) { $rd.GetName($i) })
+    $lote = New-Object System.Collections.ArrayList
+    while ($true) {
+      $hay = $rd.Read()
+      if ($hay) {
+        $o = [ordered]@{}
+        for ($i = 0; $i -lt $cols.Count; $i++) {
+          $v = $rd.GetValue($i)
+          if ($v -is [System.DBNull]) { $v = $null }
+          elseif ($v -is [string]) { $v = $v.Replace([string][char]0, '') }
+          elseif ($v -is [bool]) { $v = [int]$v }
+          $o[$cols[$i]] = $v
+        }
+        [void]$lote.Add($o); $n++
+        if ($cols[0] -eq 'id' -and $null -ne $o['id']) { $ids.Add([int]$o['id']) }
+      }
+      if ($lote.Count -ge $Bloque -or (-not $hay -and $lote.Count -gt 0)) {
+        $r = Enviar $ruta @{ filas = $lote }
+        $guardadas += $r.guardadas; $sin += $r.sinEnlace
+        $lote = New-Object System.Collections.ArrayList
+        Write-Progress -Activity $nombre -Status "$n filas enviadas"
+      }
+      if (-not $hay) { break }
+    }
+    $rd.Close()
+    Write-Progress -Activity $nombre -Completed
+    $borrados = ''
+    if (-not $Prueba -and $SINCRONIZAR -contains $p.n -and $ids.Count -gt 0) {
+      $rutaV = "/api/ingest/gestion/$($p.n)/vigentes" + $(if ($p.tipo) { "?tipo=$($p.tipo)" } else { '' })
+      $rv = Enviar $rutaV @{ ids = $ids.ToArray() }
+      $borrados = "  $($rv.borrados) borrados"
+    }
+    $seg = [Math]::Round(((Get-Date) - $t0).TotalSeconds)
+    Write-Host ("{0,-24} {1,8} leidas  {2,8} guardadas  {3,6} sin enlace  {4,4} s{5}" -f $nombre, $n, $guardadas, $sin, $seg, $borrados)
+  } catch {
+    $errores++
+    Write-Host ("{0,-24} ERROR: {1}" -f $nombre, $_.Exception.Message) -ForegroundColor Red
+  } finally { $cn.Close() }
 }
+if ($errores) { Write-Host ("Terminado con {0} tabla(s) con error. Revisa los mensajes en rojo." -f $errores) -ForegroundColor Red; exit 1 }
 Write-Host ("Terminado en {0} min." -f [Math]::Round(((Get-Date) - $inicio).TotalMinutes, 1)) -ForegroundColor Green

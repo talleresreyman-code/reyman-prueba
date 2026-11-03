@@ -244,7 +244,7 @@ export default {
         });
         $('#gLin').addEventListener('change', ev => { if (ev.target.tagName === 'SELECT') ev.target.dispatchEvent(new Event('input', { bubbles: true })); });
         $('#gLin').addEventListener('click', ev => { const b = ev.target.closest('[data-quitar]'); if (!b) return; e.lineas.splice(Number(b.closest('[data-i]').getAttribute('data-i')), 1); pintarLineas(); });
-        $('#gDto').oninput = ev => { e.dto = Number(String(ev.target.value).replace(',', '.')) || 0; recalcular(); };
+        $('#gDto').oninput = ev => { e.dto = Math.min(100, Math.max(0, Number(String(ev.target.value).replace(',', '.')) || 0)); recalcular(); };
         $('#gObs').oninput = ev => { e.obs = ev.target.value; };
         $('#gAddMO').onclick = () => { e.lineas.push({ tipo_articulo: 'MO', codigo: 'MO001', descripcion: 'Mano de obra', unidades: 1, precio: 56.5, dto: 0, iva: 21 }); pintarLineas(); };
         $('#gAddLibre').onclick = () => { e.lineas.push({ tipo_articulo: 'RE', codigo: '', descripcion: '', unidades: 1, precio: 0, dto: 0, iva: 21 }); pintarLineas(); };

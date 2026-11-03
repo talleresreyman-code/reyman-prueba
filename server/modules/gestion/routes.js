@@ -3,7 +3,7 @@
 // Desde la app se pueden crear clientes, vehículos, OT y presupuestos (serie APP). Las facturas solo se consultan:
 // la facturación legal sigue en GemiCar.
 import { all, one, q, pool } from '../../db.js';
-import { requiere, requiereApiKey, auditar } from '../../auth.js';
+import { requiere, requiereApiKey, auditar, sha256 } from '../../auth.js';
 import { calcularTotales, RECARGO } from '../../../web/gestion-calculo.js';
 
 export const modulo = { id: 'gestion', titulo: 'Gestión', corto: 'Gestión', icono: 'file', orden: 15, menu: true, permisos: ['gestion.ver'] };
@@ -14,13 +14,15 @@ const idOk = v => /^\d{1,15}$/.test(String(v || ''));
 const T = c => `coalesce(btrim(x.${c}),'')`;
 const TS = c => `(nullif(btrim(x.${c}),'')::timestamp AT TIME ZONE 'Europe/Madrid')`;
 const B = c => `coalesce(x.${c},0)<>0`;
+// Números enteros que pueden llegar como 125000.00 (decimal de SQL Server) o como texto: se reciben como numeric y se redondean
+const I = c => `round(x.${c})::int`;
 
 /* ---------- Carga desde GemiCar ----------
    Cada tabla: definición de las columnas que manda el script (jsonb_to_recordset) y el INSERT … ON CONFLICT.
    $1 = taller, $2 = filas (jsonb), $3 = tipo de documento (P/A/F) cuando aplica. */
-const DOC_REC = `id int, serie text, numero int, fecha text, cliente int, ot int, presupuesto int, estado int, aceptado int,
-  nombre_cliente text, nif text, direccion text, matricula text, vehiculo text, km int, dto_especial numeric, recargo_eq int,
-  base numeric, cuota_iva numeric, cuota_recargo numeric, total numeric, forma_pago text, observaciones text, rectificativa int,
+const DOC_REC = `id int, serie text, numero numeric, fecha text, cliente int, ot int, presupuesto int, estado numeric, aceptado numeric,
+  nombre_cliente text, nif text, direccion text, matricula text, vehiculo text, km numeric, dto_especial numeric, recargo_eq numeric,
+  base numeric, cuota_iva numeric, cuota_recargo numeric, total numeric, forma_pago text, observaciones text, rectificativa numeric,
   iva1 numeric, base1 numeric, cuota1 numeric, rec1 numeric, crec1 numeric, iva2 numeric, base2 numeric, cuota2 numeric, rec2 numeric, crec2 numeric,
   iva3 numeric, base3 numeric, cuota3 numeric, rec3 numeric, crec3 numeric`;
 const DESGLOSE = `(SELECT coalesce(jsonb_agg(jsonb_build_object('iva', v.iva, 'base', v.base, 'cuota', coalesce(v.cuota,0), 'recargo', coalesce(v.rec,0), 'cuotaRecargo', coalesce(v.crec,0),
@@ -30,17 +32,17 @@ const DESGLOSE = `(SELECT coalesce(jsonb_agg(jsonb_build_object('iva', v.iva, 'b
 
 export const TABLAS = {
   clientes: `INSERT INTO g_clientes(tenant_id, gemicar_id, codigo, nombre, nif, direccion, poblacion, cp, provincia, telefono, movil, email, forma_pago, tipo_iva, bloqueado, observaciones, alta, updated_at)
-    SELECT $1, x.id, x.codigo, ${T('nombre')}, upper(${T('nif')}), ${T('direccion')}, ${T('poblacion')}, ${T('cp')}, ${T('provincia')}, ${T('telefono')}, ${T('movil')}, lower(${T('email')}), ${T('forma_pago')},
-      coalesce(x.tipo_iva,0), ${B('bloqueado')}, ${T('observaciones')}, ${TS('alta')}, now()
-    FROM jsonb_to_recordset($2) AS x(id int, codigo int, nombre text, nif text, direccion text, poblacion text, cp text, provincia text, telefono text, movil text, email text,
-      forma_pago text, tipo_iva int, bloqueado int, observaciones text, alta text)
+    SELECT DISTINCT ON (x.id) $1, x.id, CASE WHEN btrim(x.codigo) ~ '^-?[0-9]+([.,]0*)?$' THEN round(replace(btrim(x.codigo), ',', '.')::numeric)::int END, ${T('nombre')}, upper(${T('nif')}), ${T('direccion')}, ${T('poblacion')}, ${T('cp')}, ${T('provincia')}, ${T('telefono')}, ${T('movil')}, lower(${T('email')}), ${T('forma_pago')},
+      coalesce(${I('tipo_iva')},0), ${B('bloqueado')}, ${T('observaciones')}, ${TS('alta')}, now()
+    FROM jsonb_to_recordset($2) AS x(id int, codigo text, nombre text, nif text, direccion text, poblacion text, cp text, provincia text, telefono text, movil text, email text,
+      forma_pago text, tipo_iva numeric, bloqueado numeric, observaciones text, alta text)
     WHERE x.id IS NOT NULL
     ON CONFLICT (tenant_id, gemicar_id) DO UPDATE SET codigo=EXCLUDED.codigo, nombre=EXCLUDED.nombre, nif=EXCLUDED.nif, direccion=EXCLUDED.direccion, poblacion=EXCLUDED.poblacion,
       cp=EXCLUDED.cp, provincia=EXCLUDED.provincia, telefono=EXCLUDED.telefono, movil=EXCLUDED.movil, email=EXCLUDED.email, forma_pago=EXCLUDED.forma_pago, tipo_iva=EXCLUDED.tipo_iva,
       bloqueado=EXCLUDED.bloqueado, observaciones=EXCLUDED.observaciones, alta=EXCLUDED.alta, updated_at=now()`,
 
   vehiculos: `INSERT INTO g_vehiculos(tenant_id, gemicar_id, matricula, bastidor, marca, modelo, color, combustible, fecha_itv, observaciones, updated_at)
-    SELECT $1, x.id, upper(regexp_replace(${T('matricula')}, '[\\s-]', '', 'g')), upper(${T('bastidor')}), ${T('marca')}, ${T('modelo')}, ${T('color')}, ${T('combustible')},
+    SELECT DISTINCT ON (x.id) $1, x.id, upper(regexp_replace(${T('matricula')}, '[\\s-]', '', 'g')), upper(${T('bastidor')}), ${T('marca')}, ${T('modelo')}, ${T('color')}, ${T('combustible')},
       nullif(btrim(x.fecha_itv),'')::date, ${T('observaciones')}, now()
     FROM jsonb_to_recordset($2) AS x(id int, matricula text, bastidor text, marca text, modelo text, color text, combustible text, fecha_itv text, observaciones text)
     WHERE x.id IS NOT NULL
@@ -48,18 +50,18 @@ export const TABLAS = {
       combustible=EXCLUDED.combustible, fecha_itv=EXCLUDED.fecha_itv, observaciones=EXCLUDED.observaciones, updated_at=now()`,
 
   propietarios: `INSERT INTO g_vehiculo_clientes(tenant_id, gemicar_id, vehiculo_id, cliente_id, baja)
-    SELECT $1, x.id, v.id, c.id, ${B('baja')}
-    FROM jsonb_to_recordset($2) AS x(id int, vehiculo int, cliente int, baja int)
+    SELECT DISTINCT ON (x.id) $1, x.id, v.id, c.id, ${B('baja')}
+    FROM jsonb_to_recordset($2) AS x(id int, vehiculo int, cliente int, baja numeric)
     JOIN g_vehiculos v ON v.tenant_id=$1 AND v.gemicar_id=x.vehiculo
     JOIN g_clientes c ON c.tenant_id=$1 AND c.gemicar_id=x.cliente
     ON CONFLICT (tenant_id, gemicar_id) DO UPDATE SET vehiculo_id=EXCLUDED.vehiculo_id, cliente_id=EXCLUDED.cliente_id, baja=EXCLUDED.baja`,
 
   ot: `INSERT INTO g_ot(tenant_id, gemicar_id, serie, numero, cliente_id, vehiculo_id, fecha_entrada, fecha_prevista, fecha_reparacion, km, deposito, averias, observaciones,
       abierta, situacion, situacion_recambio, aseguradora, movil, updated_at)
-    SELECT $1, x.id, ${T('serie')}, x.numero, c.id, v.id, ${TS('fecha_entrada')}, ${TS('fecha_prevista')}, ${TS('fecha_reparacion')}, x.km, x.deposito, ${T('averias')}, ${T('observaciones')},
-      coalesce(x.estado,0)=0, coalesce(x.situacion::text,''), coalesce(x.situacion_recambio::text,''), ${T('aseguradora')}, ${T('movil')}, now()
-    FROM jsonb_to_recordset($2) AS x(id int, serie text, numero int, cliente int, vehiculo int, fecha_entrada text, fecha_prevista text, fecha_reparacion text, km int, deposito int,
-      averias text, observaciones text, estado int, situacion int, situacion_recambio int, aseguradora text, movil text)
+    SELECT DISTINCT ON (x.id) $1, x.id, ${T('serie')}, ${I('numero')}, c.id, v.id, ${TS('fecha_entrada')}, ${TS('fecha_prevista')}, ${TS('fecha_reparacion')}, ${I('km')}, ${I('deposito')}, ${T('averias')}, ${T('observaciones')},
+      coalesce(x.estado,0)=0, coalesce(${I('situacion')}::text,''), coalesce(${I('situacion_recambio')}::text,''), ${T('aseguradora')}, ${T('movil')}, now()
+    FROM jsonb_to_recordset($2) AS x(id int, serie text, numero int, cliente int, vehiculo int, fecha_entrada text, fecha_prevista text, fecha_reparacion text, km numeric, deposito numeric,
+      averias text, observaciones text, estado numeric, situacion numeric, situacion_recambio numeric, aseguradora text, movil text)
     LEFT JOIN g_clientes c ON c.tenant_id=$1 AND c.gemicar_id=x.cliente
     LEFT JOIN g_vehiculos v ON v.tenant_id=$1 AND v.gemicar_id=x.vehiculo
     WHERE x.id IS NOT NULL
@@ -67,21 +69,22 @@ export const TABLAS = {
       fecha_entrada=EXCLUDED.fecha_entrada, fecha_prevista=EXCLUDED.fecha_prevista, fecha_reparacion=EXCLUDED.fecha_reparacion, km=EXCLUDED.km, deposito=EXCLUDED.deposito,
       averias=CASE WHEN g_ot.editado_app THEN g_ot.averias ELSE EXCLUDED.averias END,
       observaciones=CASE WHEN g_ot.editado_app THEN g_ot.observaciones ELSE EXCLUDED.observaciones END,
-      abierta=CASE WHEN g_ot.editado_app THEN g_ot.abierta ELSE EXCLUDED.abierta END,
-      situacion=CASE WHEN g_ot.editado_app THEN g_ot.situacion ELSE EXCLUDED.situacion END,
+      -- si GemiCar la cierra, se cierra también aquí aunque se haya cambiado en la app
+      abierta=CASE WHEN NOT EXCLUDED.abierta THEN false WHEN g_ot.editado_app THEN g_ot.abierta ELSE EXCLUDED.abierta END,
+      situacion=CASE WHEN g_ot.editado_app AND EXCLUDED.abierta THEN g_ot.situacion ELSE EXCLUDED.situacion END,
       situacion_recambio=EXCLUDED.situacion_recambio, aseguradora=EXCLUDED.aseguradora, movil=EXCLUDED.movil, updated_at=now()`,
 
   trabajos: `INSERT INTO g_ot_trabajos(tenant_id, gemicar_id, ot_id, descripcion, minutos_previstos, minutos_facturados, operario, estado)
-    SELECT $1, x.id, o.id, ${T('descripcion')}, x.minutos_previstos, x.minutos_facturados, ${T('operario')}, x.estado
-    FROM jsonb_to_recordset($2) AS x(id int, ot int, descripcion text, minutos_previstos int, minutos_facturados int, operario text, estado int)
+    SELECT DISTINCT ON (x.id) $1, x.id, o.id, ${T('descripcion')}, ${I('minutos_previstos')}, ${I('minutos_facturados')}, ${T('operario')}, ${I('estado')}
+    FROM jsonb_to_recordset($2) AS x(id int, ot int, descripcion text, minutos_previstos numeric, minutos_facturados numeric, operario text, estado numeric)
     JOIN g_ot o ON o.tenant_id=$1 AND o.gemicar_id=x.ot
     ON CONFLICT (tenant_id, gemicar_id) DO UPDATE SET ot_id=EXCLUDED.ot_id, descripcion=EXCLUDED.descripcion, minutos_previstos=EXCLUDED.minutos_previstos,
       minutos_facturados=EXCLUDED.minutos_facturados, operario=EXCLUDED.operario, estado=EXCLUDED.estado`,
 
   documentos: `INSERT INTO g_documentos(tenant_id, tipo, gemicar_id, serie, numero, fecha, cliente_id, ot_id, presupuesto_id, estado, aceptado, nombre_cliente, nif, direccion, matricula, vehiculo, km,
       dto_especial, recargo_eq, base, cuota_iva, cuota_recargo, total, desglose, forma_pago, observaciones, rectificativa, updated_at)
-    SELECT $1, $3, x.id, ${T('serie')}, x.numero, nullif(btrim(x.fecha),'')::date, c.id, o.id, p.id, x.estado, ${B('aceptado')}, ${T('nombre_cliente')}, upper(${T('nif')}), ${T('direccion')},
-      upper(regexp_replace(${T('matricula')}, '[\\s-]', '', 'g')), ${T('vehiculo')}, x.km, coalesce(x.dto_especial,0), ${B('recargo_eq')}, coalesce(x.base,0), coalesce(x.cuota_iva,0),
+    SELECT DISTINCT ON (x.id) $1, $3, x.id, ${T('serie')}, ${I('numero')}, nullif(btrim(x.fecha),'')::date, c.id, o.id, p.id, ${I('estado')}, ${B('aceptado')}, ${T('nombre_cliente')}, upper(${T('nif')}), ${T('direccion')},
+      upper(regexp_replace(${T('matricula')}, '[\\s-]', '', 'g')), ${T('vehiculo')}, ${I('km')}, coalesce(x.dto_especial,0), ${B('recargo_eq')}, coalesce(x.base,0), coalesce(x.cuota_iva,0),
       coalesce(x.cuota_recargo,0), coalesce(x.total,0), ${DESGLOSE}, ${T('forma_pago')}, ${T('observaciones')}, ${B('rectificativa')}, now()
     FROM jsonb_to_recordset($2) AS x(${DOC_REC})
     LEFT JOIN g_clientes c ON c.tenant_id=$1 AND c.gemicar_id=x.cliente
@@ -95,24 +98,24 @@ export const TABLAS = {
       observaciones=EXCLUDED.observaciones, rectificativa=EXCLUDED.rectificativa, updated_at=now()`,
 
   lineas: `INSERT INTO g_documento_lineas(tenant_id, tipo, gemicar_id, documento_id, orden, tipo_articulo, codigo, descripcion, unidades, precio, dto, iva, albaran_gemicar)
-    SELECT $1, $3, x.id, d.id, coalesce(x.orden, x.id), ${T('tipo_articulo')}, ${T('codigo')}, ${T('descripcion')}, coalesce(x.unidades,0), coalesce(x.precio,0), coalesce(x.dto,0),
+    SELECT DISTINCT ON (x.id) $1, $3, x.id, d.id, coalesce(${I('orden')}, x.id), ${T('tipo_articulo')}, ${T('codigo')}, ${T('descripcion')}, coalesce(x.unidades,0), coalesce(x.precio,0), coalesce(x.dto,0),
       coalesce(x.iva,0), x.albaran
-    FROM jsonb_to_recordset($2) AS x(id int, doc int, orden int, tipo_articulo text, codigo text, descripcion text, unidades numeric, precio numeric, dto numeric, iva numeric, albaran int)
+    FROM jsonb_to_recordset($2) AS x(id int, doc int, orden numeric, tipo_articulo text, codigo text, descripcion text, unidades numeric, precio numeric, dto numeric, iva numeric, albaran int)
     JOIN g_documentos d ON d.tenant_id=$1 AND d.tipo=$3 AND d.gemicar_id=x.doc
     ON CONFLICT (tenant_id, tipo, gemicar_id) DO UPDATE SET documento_id=EXCLUDED.documento_id, orden=EXCLUDED.orden, tipo_articulo=EXCLUDED.tipo_articulo, codigo=EXCLUDED.codigo,
       descripcion=EXCLUDED.descripcion, unidades=EXCLUDED.unidades, precio=EXCLUDED.precio, dto=EXCLUDED.dto, iva=EXCLUDED.iva, albaran_gemicar=EXCLUDED.albaran_gemicar`,
 
   articulos: `INSERT INTO g_articulos(tenant_id, gemicar_id, codigo, descripcion, tipo_articulo, familia, pvp, pme, iva, stock, control_stock, ultima_venta)
-    SELECT $1, x.id, ${T('codigo')}, ${T('descripcion')}, ${T('tipo_articulo')}, ${T('familia')}, coalesce(x.pvp,0), coalesce(x.pme,0), coalesce(x.iva,21), coalesce(x.stock,0),
+    SELECT DISTINCT ON (x.id) $1, x.id, ${T('codigo')}, ${T('descripcion')}, ${T('tipo_articulo')}, ${T('familia')}, coalesce(x.pvp,0), coalesce(x.pme,0), coalesce(x.iva,21), coalesce(x.stock,0),
       coalesce(x.control_stock,1)<>0, nullif(btrim(x.ultima_venta),'')::date
-    FROM jsonb_to_recordset($2) AS x(id int, codigo text, descripcion text, tipo_articulo text, familia text, pvp numeric, pme numeric, iva numeric, stock numeric, control_stock int, ultima_venta text)
+    FROM jsonb_to_recordset($2) AS x(id int, codigo text, descripcion text, tipo_articulo text, familia text, pvp numeric, pme numeric, iva numeric, stock numeric, control_stock numeric, ultima_venta text)
     WHERE x.id IS NOT NULL
     ON CONFLICT (tenant_id, gemicar_id) DO UPDATE SET codigo=EXCLUDED.codigo, descripcion=EXCLUDED.descripcion, tipo_articulo=EXCLUDED.tipo_articulo, familia=EXCLUDED.familia,
       pvp=EXCLUDED.pvp, pme=EXCLUDED.pme, iva=EXCLUDED.iva, stock=EXCLUDED.stock, control_stock=EXCLUDED.control_stock, ultima_venta=EXCLUDED.ultima_venta`,
 
   citas: `INSERT INTO g_citas(tenant_id, gemicar_id, fecha, cliente_id, vehiculo_id, ot_id, nombre, telefono, matricula, averia, confirmada)
-    SELECT $1, x.id, ${TS('fecha')}, c.id, v.id, o.id, ${T('nombre')}, ${T('telefono')}, upper(regexp_replace(${T('matricula')}, '[\\s-]', '', 'g')), ${T('averia')}, ${B('confirmada')}
-    FROM jsonb_to_recordset($2) AS x(id int, fecha text, cliente int, vehiculo int, ot int, nombre text, telefono text, matricula text, averia text, confirmada int)
+    SELECT DISTINCT ON (x.id) $1, x.id, ${TS('fecha')}, c.id, v.id, o.id, ${T('nombre')}, ${T('telefono')}, upper(regexp_replace(${T('matricula')}, '[\\s-]', '', 'g')), ${T('averia')}, ${B('confirmada')}
+    FROM jsonb_to_recordset($2) AS x(id int, fecha text, cliente int, vehiculo int, ot int, nombre text, telefono text, matricula text, averia text, confirmada numeric)
     LEFT JOIN g_clientes c ON c.tenant_id=$1 AND c.gemicar_id=x.cliente
     LEFT JOIN g_vehiculos v ON v.tenant_id=$1 AND v.gemicar_id=x.vehiculo
     LEFT JOIN g_ot o ON o.tenant_id=$1 AND o.gemicar_id=x.ot
@@ -121,7 +124,7 @@ export const TABLAS = {
       telefono=EXCLUDED.telefono, matricula=EXCLUDED.matricula, averia=EXCLUDED.averia, confirmada=EXCLUDED.confirmada`,
 
   catalogo: `INSERT INTO g_catalogos(tenant_id, tipo, clave, datos)
-    SELECT $1, $3, btrim(e->>'clave'), e FROM jsonb_array_elements($2) e WHERE coalesce(btrim(e->>'clave'),'') <> ''
+    SELECT DISTINCT ON (btrim(e->>'clave')) $1, $3, btrim(e->>'clave'), e FROM jsonb_array_elements($2) e WHERE coalesce(btrim(e->>'clave'),'') <> ''
     ON CONFLICT (tenant_id, tipo, clave) DO UPDATE SET datos=EXCLUDED.datos`
 };
 const CON_TIPO = { documentos: /^[PAF]$/, lineas: /^[PAF]$/, catalogo: /^(tipo_articulo|forma_pago|iva|situacion_recambio|operario)$/ };
@@ -156,21 +159,55 @@ async function siguiente(c, tenantId, clave) {
   return r.rows[0].valor;
 }
 
+const entre = (v, min, max) => Math.min(max, Math.max(min, v));
 function limpiarLineas(lineas) {
   if (!Array.isArray(lineas)) return [];
   return lineas.slice(0, 300).map((l, i) => ({
     orden: i + 1, tipo_articulo: txt(l.tipo_articulo, 4).toUpperCase(), codigo: txt(l.codigo, 30), descripcion: txt(l.descripcion, 2500),
-    unidades: num(l.unidades), precio: num(l.precio), dto: Math.min(100, Math.max(0, num(l.dto))), iva: num(l.iva),
+    unidades: num(l.unidades), precio: num(l.precio), dto: entre(num(l.dto), 0, 100), iva: num(l.iva),
     articulo_id: idOk(l.articulo_id) ? Number(l.articulo_id) : null
   })).filter(l => l.descripcion || l.codigo);
 }
+// Valores fuera de rango: error claro en lugar de un fallo de la base de datos
+function errorLineas(lineas) {
+  for (const l of lineas) {
+    if (Math.abs(l.unidades) > 99999) return 'Unidades fuera de rango en «' + (l.descripcion || l.codigo).slice(0, 40) + '»';
+    if (Math.abs(l.precio) > 999999) return 'Precio fuera de rango en «' + (l.descripcion || l.codigo).slice(0, 40) + '»';
+    if (l.iva < 0 || l.iva > 30) return 'IVA no válido en «' + (l.descripcion || l.codigo).slice(0, 40) + '»';
+  }
+  return null;
+}
+const kmValido = v => v === '' || v == null ? null : (Number.isFinite(num(v)) && num(v) >= 0 && num(v) <= 9999999 ? Math.round(num(v)) : undefined);
+const fechaValida = v => { if (!v) return null; const d = new Date(v); return isNaN(d) || d.getFullYear() < 2000 || d.getFullYear() > 2100 ? undefined : d; };
 
 const vistaOT = o => o && ({ ...o, ref: (o.origen === 'app' ? 'APP-' : (o.serie ? o.serie + '-' : '')) + (o.numero || '') });
 const refDoc = d => d && ((d.origen === 'app' ? 'APP' : d.serie) + '-' + (d.numero || ''));
 
 export function registrar(app) {
   /* ---------- Entrada de datos de GemiCar (clave de API) ---------- */
-  app.post('/api/ingest/gestion/:tabla', { preHandler: requiereApiKey, bodyLimit: 30 * 1024 * 1024 }, async (req, reply) => {
+  // Solo la clave «importador» (la de deploy/instalar.sh) puede cargar datos de GemiCar: otras claves del taller, no
+  const soloImportador = async (req, reply) => {
+    const k = await one('SELECT nombre FROM api_keys WHERE key_hash=$1 AND activo', [sha256(req.headers['x-api-key'] || '')]);
+    if (!k || !/^importador/i.test(k.nombre)) return reply.code(403).send({ ok: false, error: 'Esta clave no puede cargar datos de GemiCar (usa la clave «importador»)' });
+  };
+  const ingest = { preHandler: [requiereApiKey, soloImportador], bodyLimit: 30 * 1024 * 1024 };
+
+  // Tras una carga completa de una tabla, el script manda todos sus id: lo que ya no está en GemiCar se borra aquí
+  app.post('/api/ingest/gestion/:tabla/vigentes', ingest, async (req, reply) => {
+    const tabla = req.params.tabla, tipo = (req.query || {}).tipo;
+    const T = { propietarios: 'g_vehiculo_clientes', trabajos: 'g_ot_trabajos', lineas: 'g_documento_lineas', documentos: 'g_documentos', citas: 'g_citas' }[tabla];
+    if (!T) return reply.code(400).send({ ok: false, error: 'Tabla no admitida: ' + tabla });
+    if ((tabla === 'lineas' || tabla === 'documentos') && !/^[PAF]$/.test(String(tipo || ''))) return reply.code(400).send({ ok: false, error: 'Falta el tipo' });
+    const ids = ((req.body || {}).ids || []).map(Number).filter(n => Number.isInteger(n) && n > 0 && n < 2147483648);
+    if (!ids.length) return reply.code(400).send({ ok: false, error: 'Lista de id vacía: no se borra nada por seguridad' });
+    const conTipo = tabla === 'lineas' || tabla === 'documentos';
+    const r = await q(`DELETE FROM ${T} WHERE tenant_id=$1 AND gemicar_id IS NOT NULL ${conTipo ? 'AND tipo=$3' : ''} ${tabla === 'documentos' ? "AND origen='gemicar'" : ''}
+      AND NOT (gemicar_id = ANY($2::int[]))`, conTipo ? [req.tenant.id, ids, tipo] : [req.tenant.id, ids]);
+    await q('INSERT INTO g_importaciones(tenant_id, tabla, filas, ms) VALUES ($1,$2,$3,0)', [req.tenant.id, 'borrados ' + tabla + (tipo ? ':' + tipo : ''), r.rowCount]);
+    return { ok: true, borrados: r.rowCount };
+  });
+
+  app.post('/api/ingest/gestion/:tabla', ingest, async (req, reply) => {
     const b = req.body;
     const filas = Array.isArray(b) ? b : (b && b.filas);
     try {
@@ -360,13 +397,16 @@ export function registrar(app) {
     if (!cli) cli = await one('SELECT c.id, c.movil FROM g_vehiculo_clientes vc JOIN g_clientes c ON c.id=vc.cliente_id WHERE vc.vehiculo_id=$1 ORDER BY vc.baja, vc.id DESC LIMIT 1', [v.id]);
     if (!cli) return reply.code(400).send({ ok: false, error: 'El vehículo no tiene cliente: elige uno' });
     const sit = txt(b.situacion, 6), sits = ((req.tenant.config || {}).taller || {}).situaciones || {};
+    const km = kmValido(b.km), prevista = fechaValida(b.fecha_prevista);
+    if (km === undefined) return reply.code(400).send({ ok: false, error: 'Km no válidos' });
+    if (prevista === undefined) return reply.code(400).send({ ok: false, error: 'Fecha prevista no válida' });
     const c = await pool.connect();
     try {
       await c.query('BEGIN');
       const numero = await siguiente(c, t, 'OT');
       const r = await c.query(`INSERT INTO g_ot(tenant_id, serie, numero, cliente_id, vehiculo_id, fecha_entrada, fecha_prevista, km, averias, observaciones, abierta, situacion, movil, origen, creado_por)
         VALUES ($1,'APP',$2,$3,$4,now(),$5,$6,$7,$8,true,$9,$10,'app',$11) RETURNING id`,
-        [t, numero, cli.id, v.id, b.fecha_prevista ? new Date(b.fecha_prevista) : null, Number.isInteger(Number(b.km)) && b.km !== '' ? Number(b.km) : null,
+        [t, numero, cli.id, v.id, prevista, km,
           txt(b.averias, 2500), txt(b.observaciones, 2500), sits[sit] ? sit : '', txt(b.movil, 25) || cli.movil || '', req.user.id]);
       await c.query('COMMIT');
       await auditar(t, req.user.id, 'gestion_ot_alta', { id: r.rows[0].id, numero });
@@ -380,11 +420,12 @@ export function registrar(app) {
     if (!o) return reply.code(404).send({ ok: false, error: 'No existe' });
     const b = req.body || {}, sits = ((req.tenant.config || {}).taller || {}).situaciones || {};
     if (b.situacion !== undefined && b.situacion !== '' && !sits[String(b.situacion)]) return reply.code(400).send({ ok: false, error: 'Situación no válida' });
+    if (b.km !== undefined && kmValido(b.km) === undefined) return reply.code(400).send({ ok: false, error: 'Km no válidos' });
     const n = {
       situacion: b.situacion !== undefined ? String(b.situacion) : o.situacion,
       averias: b.averias !== undefined ? txt(b.averias, 2500) : o.averias,
       observaciones: b.observaciones !== undefined ? txt(b.observaciones, 2500) : o.observaciones,
-      km: b.km !== undefined ? (b.km === '' || b.km === null ? null : Math.round(num(b.km))) : o.km,
+      km: b.km !== undefined ? kmValido(b.km) : o.km,
       abierta: b.abierta !== undefined ? !!b.abierta : o.abierta
     };
     await q('UPDATE g_ot SET situacion=$1, averias=$2, observaciones=$3, km=$4, abierta=$5, editado_app=true, updated_at=now() WHERE id=$6', [n.situacion, n.averias, n.observaciones, n.km, n.abierta, o.id]);
@@ -395,10 +436,12 @@ export function registrar(app) {
   // Presupuesto nuevo (o albarán desde un presupuesto). Los totales siempre los calcula el servidor.
   async function guardarDocumento(c, tenant, userId, { id, tipo, cliente, ot, vehiculo, b, lineas, presupuestoId }) {
     const recargoEq = !!cliente && cliente.tipo_iva === 2;
-    const tot = calcularTotales(lineas, { dtoEspecial: num(b.dto_especial), recargoEq, recargos: await recargosDe(tenant.id) });
+    const dtoEsp = entre(num(b.dto_especial), 0, 100);
+    const tot = calcularTotales(lineas, { dtoEspecial: dtoEsp, recargoEq, recargos: await recargosDe(tenant.id) });
+    if (Math.abs(tot.total) >= 1e9) throw Object.assign(new Error('Importe total fuera de rango'), { statusCode: 400 });
     const cab = [cliente ? cliente.id : null, ot ? ot.id : null, cliente ? cliente.nombre : txt(b.nombre_cliente, 200), cliente ? cliente.nif : '', cliente ? [cliente.direccion, cliente.cp, cliente.poblacion].filter(Boolean).join(' ') : '',
       vehiculo ? vehiculo.matricula : '', vehiculo ? [vehiculo.marca, vehiculo.modelo].filter(Boolean).join(' ') : '', ot && ot.km != null ? ot.km : null,
-      Math.min(100, Math.max(0, num(b.dto_especial))), recargoEq, tot.base, tot.cuotaIva, tot.cuotaRecargo, tot.total, JSON.stringify(tot.desglose), txt(b.observaciones, 2000)];
+      dtoEsp, recargoEq, tot.base, tot.cuotaIva, tot.cuotaRecargo, tot.total, JSON.stringify(tot.desglose), txt(b.observaciones, 2000)];
     let docId = id;
     if (!docId) {
       const numero = await siguiente(c, tenant.id, tipo);
@@ -433,6 +476,7 @@ export function registrar(app) {
     if (b.tipo && b.tipo !== 'P') return reply.code(400).send({ ok: false, error: 'Desde la app de prueba solo se crean presupuestos. Las facturas siguen en GemiCar.' });
     const lineas = limpiarLineas(b.lineas);
     if (!lineas.length) return reply.code(400).send({ ok: false, error: 'Añade al menos una línea' });
+    const errL = errorLineas(lineas); if (errL) return reply.code(400).send({ ok: false, error: errL });
     const ctxd = await contexto(t.id, b);
     if (!ctxd.cliente) return reply.code(400).send({ ok: false, error: 'Elige el cliente' });
     const c = await pool.connect();
@@ -452,10 +496,15 @@ export function registrar(app) {
     if (d.origen !== 'app' || d.tipo !== 'P' || d.estado) return reply.code(409).send({ ok: false, error: 'Solo se pueden cambiar los presupuestos de la app que no se han pasado a albarán' });
     const b = req.body || {}, lineas = limpiarLineas(b.lineas);
     if (!lineas.length) return reply.code(400).send({ ok: false, error: 'Añade al menos una línea' });
+    const errL = errorLineas(lineas); if (errL) return reply.code(400).send({ ok: false, error: errL });
     const ctxd = await contexto(req.tenant.id, { cliente_id: d.cliente_id, ot_id: d.ot_id, ...b });
+    if (!ctxd.cliente) return reply.code(400).send({ ok: false, error: 'Elige el cliente' });
     const c = await pool.connect();
     try {
       await c.query('BEGIN');
+      // bloqueo: si a la vez se está pasando a albarán, no se cambia
+      const sigue = await c.query("SELECT 1 FROM g_documentos WHERE id=$1 AND coalesce(estado,0)=0 FOR UPDATE", [d.id]);
+      if (!sigue.rowCount) { await c.query('ROLLBACK'); return reply.code(409).send({ ok: false, error: 'Este presupuesto ya se ha pasado a albarán' }); }
       const r = await guardarDocumento(c, req.tenant, req.user.id, { id: d.id, tipo: 'P', ...ctxd, b, lineas });
       await c.query('COMMIT');
       await auditar(req.tenant.id, req.user.id, 'gestion_presupuesto_cambio', { id: d.id, total: r.totales.total });
@@ -465,8 +514,8 @@ export function registrar(app) {
 
   app.post('/api/gestion/documentos/:id/aceptar', editar, async (req, reply) => {
     if (!idOk(req.params.id)) return reply.code(400).send({ ok: false, error: 'Id no válido' });
-    const r = await one(`UPDATE g_documentos SET aceptado = NOT aceptado, updated_at=now() WHERE id=$1 AND tenant_id=$2 AND tipo='P' AND origen='app' RETURNING id, aceptado`, [req.params.id, req.tenant.id]);
-    if (!r) return reply.code(404).send({ ok: false, error: 'Solo los presupuestos de la app' });
+    const r = await one(`UPDATE g_documentos SET aceptado = NOT aceptado, updated_at=now() WHERE id=$1 AND tenant_id=$2 AND tipo='P' AND origen='app' AND coalesce(estado,0)=0 RETURNING id, aceptado`, [req.params.id, req.tenant.id]);
+    if (!r) return reply.code(409).send({ ok: false, error: 'Solo presupuestos de la app sin pasar a albarán' });
     await auditar(req.tenant.id, req.user.id, 'gestion_presupuesto_aceptado', r);
     return { ok: true, aceptado: r.aceptado };
   });
@@ -482,8 +531,10 @@ export function registrar(app) {
     const c = await pool.connect();
     try {
       await c.query('BEGIN');
+      // se marca primero como servido: si dos personas pulsan a la vez, solo uno crea el albarán
+      const marca = await c.query("UPDATE g_documentos SET estado=1, aceptado=true, updated_at=now() WHERE id=$1 AND coalesce(estado,0)=0 RETURNING id", [p.id]);
+      if (!marca.rowCount) { await c.query('ROLLBACK'); return reply.code(409).send({ ok: false, error: 'Este presupuesto ya está pasado a albarán' }); }
       const r = await guardarDocumento(c, req.tenant, req.user.id, { tipo: 'A', ...ctxd, b: { dto_especial: p.dto_especial, observaciones: p.observaciones }, lineas, presupuestoId: p.id });
-      await c.query("UPDATE g_documentos SET estado=1, aceptado=true, updated_at=now() WHERE id=$1", [p.id]);
       await c.query('COMMIT');
       await auditar(req.tenant.id, req.user.id, 'gestion_albaran_alta', { id: r.id, presupuesto: p.id });
       return { ok: true, id: r.id };

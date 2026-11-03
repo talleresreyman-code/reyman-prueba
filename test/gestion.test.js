@@ -14,15 +14,17 @@ const { ROLES_BASE } = await import('../server/permisos.js');
 const { CONFIG_BASE } = await import('../server/taller-base.js');
 const { calcularTotales } = await import('../web/gestion-calculo.js');
 
-let app, KEY, KEY2;
+let app, KEY, KEY2, KEY_N8N;
 const cookies = {};
 async function nuevoTaller(slug, dominio) {
   const t = await one('INSERT INTO tenants(slug,nombre,config) VALUES ($1,$2,$3) RETURNING *', [slug, 'Taller ' + slug, { ...CONFIG_BASE, seguridad: { dobleFactor: false } }]);
   for (const r of ROLES_BASE) await q('INSERT INTO roles(tenant_id,clave,nombre,permisos) VALUES ($1,$2,$3,$4)', [t.id, r.clave, r.nombre, r.permisos]);
   await q('INSERT INTO tenant_domains(domain,tenant_id) VALUES ($1,$2)', [dominio, t.id]);
   const k = 'rey_' + crypto.randomBytes(12).toString('hex');
-  await q('INSERT INTO api_keys(tenant_id,nombre,key_hash) VALUES ($1,$2,$3)', [t.id, 'test', sha256(k)]);
-  return { t, k };
+  await q('INSERT INTO api_keys(tenant_id,nombre,key_hash) VALUES ($1,$2,$3)', [t.id, 'importador', sha256(k)]);
+  const n8n = 'rey_' + crypto.randomBytes(12).toString('hex');
+  await q('INSERT INTO api_keys(tenant_id,nombre,key_hash) VALUES ($1,$2,$3)', [t.id, 'n8n', sha256(n8n)]);
+  return { t, k, n8n };
 }
 async function usuario(t, u, rol) {
   const r = await one('SELECT id FROM roles WHERE tenant_id=$1 AND clave=$2', [t.id, rol]);
@@ -46,7 +48,7 @@ const DOC = (o) => Object.assign({ serie: '26', estado: 0, aceptado: 0, rectific
 before(async () => {
   await q('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
   await migrate(() => {});
-  const a = await nuevoTaller('g', 'g.test'); KEY = a.k;
+  const a = await nuevoTaller('g', 'g.test'); KEY = a.k; KEY_N8N = a.n8n;
   const b = await nuevoTaller('h', 'h.test'); KEY2 = b.k;
   await usuario(a.t, 'jefe', 'admin'); await usuario(a.t, 'ofi', 'oficina'); await usuario(a.t, 'meca', 'mecanico'); await usuario(b.t, 'otro', 'admin');
   app = await crearApp({ logger: false });
@@ -220,4 +222,52 @@ test('altas de cliente y vehículo, cambio de propietario', async () => {
   r = await req('PATCH', '/api/gestion/clientes/' + cid, { user: 'ofi', body: { movil: '699000111' } });
   assert.equal(r.j.ok, true);
   assert.equal((await one('SELECT movil, nombre FROM g_clientes WHERE id=$1', [cid])).movil, '699000111');
+});
+
+test('revisión: números como decimal o texto, claves, borrados, carreras y límites', async () => {
+  // SQL Server puede mandar enteros como 125000.00 o códigos como texto
+  let r = await subir('clientes', [{ id: 600, codigo: '600.00', nombre: 'DECIMAL SA', tipo_iva: 0.0, bloqueado: 0 }, { id: 601, codigo: 'C001', nombre: 'CODIGO TEXTO' }]);
+  assert.equal(r.j.guardadas, 2, JSON.stringify(r.j));
+  assert.equal((await one('SELECT codigo FROM g_clientes WHERE gemicar_id=600')).codigo, 600);
+  assert.equal((await one('SELECT codigo FROM g_clientes WHERE gemicar_id=601')).codigo, null);
+  r = await subir('ot', [{ id: 9100, serie: 'A', numero: 261500.0, cliente: 600, vehiculo: 801, fecha_entrada: '2026-11-02T08:00:00', km: '125000.00', deposito: 3.0, estado: 0, situacion: 7.0 }]);
+  assert.equal(r.j.guardadas, 1, JSON.stringify(r.j));
+  assert.deepEqual(await one('SELECT numero, km, situacion FROM g_ot WHERE gemicar_id=9100'), { numero: 261500, km: 125000, situacion: '7' });
+  r = await subir('catalogo', [{ clave: '1', nombre: 'A' }, { clave: '1', nombre: 'B' }], 'operario');
+  assert.equal(r.code, 200, 'claves repetidas en el mismo envío no rompen la carga');
+  // otra clave del taller (n8n) no puede cargar
+  assert.equal((await subir('clientes', [{ id: 700, nombre: 'X' }], null, KEY_N8N)).code, 403);
+  // GemiCar cierra una OT que se cambió en la app: se cierra también aquí
+  const oid = (await one('SELECT id FROM g_ot WHERE gemicar_id=9100')).id;
+  await req('PATCH', '/api/gestion/ot/' + oid, { user: 'ofi', body: { situacion: '15' } });
+  await subir('ot', [{ id: 9100, serie: 'A', numero: 261500, cliente: 600, vehiculo: 801, estado: 1, situacion: 24 }]);
+  assert.deepEqual(await one('SELECT abierta, situacion FROM g_ot WHERE id=$1', [oid]), { abierta: false, situacion: '24' });
+  // borrados en GemiCar
+  await subir('lineas', [{ id: 3, doc: 90, descripcion: 'Sobra', unidades: 1, precio: 1, iva: 21 }], 'F');
+  assert.equal((await req('POST', '/api/ingest/gestion/lineas/vigentes?tipo=F', { key: KEY, body: { ids: [] } })).code, 400, 'lista vacía no borra');
+  r = await req('POST', '/api/ingest/gestion/lineas/vigentes?tipo=F', { key: KEY, body: { ids: [1, 2] } });
+  assert.equal(r.j.borrados, 1);
+  assert.equal((await one("SELECT count(*)::int AS n FROM g_documento_lineas WHERE tipo='F'")).n, 2);
+  // límites
+  const cid = (await one('SELECT id FROM g_clientes WHERE gemicar_id=501')).id;
+  r = await req('POST', '/api/gestion/documentos', { user: 'ofi', body: { cliente_id: cid, dto_especial: 150, lineas: [{ descripcion: 'x', unidades: 1, precio: 100, iva: 21 }] } });
+  assert.equal(r.j.totales.total, 0, 'dto. especial máximo 100 %');
+  const d = await one('SELECT dto_especial, total FROM g_documentos WHERE id=$1', [r.j.id]);
+  assert.equal(Number(d.dto_especial), 100); assert.equal(Number(d.total), 0);
+  assert.equal((await req('POST', '/api/gestion/documentos', { user: 'ofi', body: { cliente_id: cid, lineas: [{ descripcion: 'x', unidades: 1, precio: 1, iva: 2100 }] } })).code, 400);
+  assert.equal((await req('POST', '/api/gestion/documentos', { user: 'ofi', body: { cliente_id: cid, lineas: [{ descripcion: 'x', unidades: 1e9, precio: 1, iva: 21 }] } })).code, 400);
+  const vid = (await one('SELECT id FROM g_vehiculos WHERE gemicar_id=801')).id;
+  assert.equal((await req('POST', '/api/gestion/ot', { user: 'ofi', body: { vehiculo_id: vid, km: '99999999999' } })).code, 400);
+  assert.equal((await req('POST', '/api/gestion/ot', { user: 'ofi', body: { vehiculo_id: vid, fecha_prevista: 'mañana' } })).code, 400);
+  // dos pulsaciones a la vez en «Pasar a albarán»: solo un albarán
+  const p = await req('POST', '/api/gestion/documentos', { user: 'ofi', body: { cliente_id: cid, lineas: [{ descripcion: 'x', unidades: 1, precio: 10, iva: 21 }] } });
+  const dos = await Promise.all([1, 2].map(() => req('POST', '/api/gestion/documentos/' + p.j.id + '/albaran', { user: 'ofi' })));
+  assert.deepEqual(dos.map(x => x.code).sort(), [200, 409]);
+  assert.equal((await one('SELECT count(*)::int AS n FROM g_documentos WHERE presupuesto_id=$1', [p.j.id])).n, 1);
+  assert.equal((await req('POST', '/api/gestion/documentos/' + p.j.id + '/aceptar', { user: 'ofi' })).code, 409, 'no se quita el aceptado a uno ya pasado');
+  // PUT con un cliente de otro taller: 400, no se guarda sin cliente
+  const otro = await nuevoTaller('z', 'z.test');
+  const cz = await one("INSERT INTO g_clientes(tenant_id, nombre) VALUES ($1,'AJENO') RETURNING id", [otro.t.id]);
+  const p2 = await req('POST', '/api/gestion/documentos', { user: 'ofi', body: { cliente_id: cid, lineas: [{ descripcion: 'x', unidades: 1, precio: 10, iva: 21 }] } });
+  assert.equal((await req('PUT', '/api/gestion/documentos/' + p2.j.id, { user: 'ofi', body: { cliente_id: cz.id, lineas: [{ descripcion: 'x', unidades: 1, precio: 10, iva: 21 }] } })).code, 400);
 });
