@@ -272,7 +272,7 @@ export function registrar(app) {
     const cliente = o.cliente_id ? await one('SELECT id, nombre, nif, movil, telefono, email, tipo_iva FROM g_clientes WHERE id=$1', [o.cliente_id]) : null;
     const vehiculo = o.vehiculo_id ? await one('SELECT id, matricula, marca, modelo, bastidor, color FROM g_vehiculos WHERE id=$1', [o.vehiculo_id]) : null;
     const trabajos = await all('SELECT * FROM g_ot_trabajos WHERE ot_id=$1 ORDER BY id', [o.id]);
-    const documentos = (await all(docResumen + ' WHERE d.ot_id=$1 ORDER BY CASE d.tipo WHEN 'P' THEN 1 WHEN 'A' THEN 2 ELSE 3 END, d.fecha, d.id', [o.id])).map(d => ({ ...d, ref: refDoc(d) }));
+    const documentos = (await all(docResumen + ` WHERE d.ot_id=$1 ORDER BY CASE d.tipo WHEN 'P' THEN 1 WHEN 'A' THEN 2 ELSE 3 END, d.fecha, d.id`, [o.id])).map(d => ({ ...d, ref: refDoc(d) }));
     return { ok: true, ot: vistaOT(o), cliente, vehiculo, trabajos, documentos };
   });
 
