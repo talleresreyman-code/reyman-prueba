@@ -24,12 +24,13 @@ import * as biblioteca from './modules/biblioteca/routes.js';
 import * as seguridad from './modules/seguridad/routes.js';
 import * as tablet from './modules/tablet/routes.js';
 import * as economia from './modules/economia/routes.js';
+import * as gestion from './modules/gestion/routes.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 // Para añadir un módulo nuevo: crear server/modules/<id>/routes.js (exporta modulo y registrar)
 // y web/modules/<id>.js, y añadirlo a esta lista.
-export const MODULOS = [core, seguridad, tablet, acuerdo, avisos, taller, medios, jornada, tiempos, indicadores, economia, personal, biblioteca, asistente, admin, vigilante, ayuda];
+export const MODULOS = [core, seguridad, tablet, acuerdo, avisos, gestion, taller, medios, jornada, tiempos, indicadores, economia, personal, biblioteca, asistente, admin, vigilante, ayuda];
 
 export async function crearApp({ logger = { level: config.logLevel } } = {}) {
   const app = Fastify({ logger, trustProxy: true, bodyLimit: 15 * 1024 * 1024 });

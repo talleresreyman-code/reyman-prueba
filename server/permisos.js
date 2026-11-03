@@ -29,6 +29,8 @@ export const PERMISOS = {
   'personal.gestionar': 'Enviar comunicados y documentos a la plantilla (nóminas, contratos, RGPD…), pedir firmas y ver quién ha leído y firmado',
   'biblioteca.gestionar': 'Ordenar los documentos del taller: cambiar y quitar los que haya subido cualquiera',
   'economia.ver': 'Ver la economía del taller (ventas, márgenes, coste de personal, clientes, proveedores, cobros y pagos). Además, solo las personas elegidas en Economía → Ajustes',
+  'gestion.ver': 'Gestión: consultar clientes, vehículos, OT, presupuestos, albaranes y facturas (copia de GemiCar)',
+  'gestion.editar': 'Gestión: crear y cambiar clientes, vehículos, OT y presupuestos de la app',
   'admin.usuarios': 'Gestionar usuarios, PIN y roles',
   'admin.historial': 'Ver el historial de cambios (quién ha hecho qué y cuándo)',
   'admin.actualizar': 'Actualizar la app del servidor a la última versión y forzar la recarga en todos los dispositivos',
@@ -39,7 +41,7 @@ export const PERMISOS = {
 // Roles que se crean por defecto en cada taller nuevo
 export const ROLES_BASE = [
   { clave: 'admin', nombre: 'Administración', permisos: ['*'] },
-  { clave: 'oficina', nombre: 'Oficina', permisos: ['indicadores.ver', 'personal.gestionar', 'biblioteca.gestionar', 'avisos.*', 'asistente.*', 'tiempos.*', 'jornada.fichar', 'jornada.ver_propio', 'jornada.ver_todos', 'jornada.corregir', 'taller.ver_todo', 'taller.mis_coches', 'taller.ver_clientes', 'taller.ver_parados', 'taller.fotos', 'taller.fotos_borrar', 'taller.fotos_enviar', 'taller.docs_enviar'] },
+  { clave: 'oficina', nombre: 'Oficina', permisos: ['gestion.ver', 'gestion.editar', 'indicadores.ver', 'personal.gestionar', 'biblioteca.gestionar', 'avisos.*', 'asistente.*', 'tiempos.*', 'jornada.fichar', 'jornada.ver_propio', 'jornada.ver_todos', 'jornada.corregir', 'taller.ver_todo', 'taller.mis_coches', 'taller.ver_clientes', 'taller.ver_parados', 'taller.fotos', 'taller.fotos_borrar', 'taller.fotos_enviar', 'taller.docs_enviar'] },
   { clave: 'mecanico', nombre: 'Mecánico', permisos: ['taller.mis_coches', 'taller.ver_todo', 'taller.fotos', 'tiempos.fichar', 'jornada.fichar', 'jornada.ver_propio'] }
 ];
 

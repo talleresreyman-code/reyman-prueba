@@ -77,8 +77,8 @@ test('PIN incorrecto bloquea tras 5 intentos', async () => {
 
 test('cada rol ve solo sus módulos', async () => {
   const mods = async u => (await req('GET', '/api/yo', { user: u })).j.modulos.map(m => m.id).join(',');
-  assert.equal(await mods('jefe'), 'avisos,taller,personal,jornada,biblioteca,tiempos,indicadores,economia,asistente,admin,ayuda', 'administración ve Jornada aunque esté oculta');
-  assert.equal(await mods('ofi'), 'avisos,taller,personal,biblioteca,tiempos,indicadores,asistente,ayuda');
+  assert.equal(await mods('jefe'), 'avisos,gestion,taller,personal,jornada,biblioteca,tiempos,indicadores,economia,asistente,admin,ayuda', 'administración ve Jornada aunque esté oculta');
+  assert.equal(await mods('ofi'), 'avisos,gestion,taller,personal,biblioteca,tiempos,indicadores,asistente,ayuda');
   assert.equal(await mods('meca'), 'taller,personal,biblioteca,ayuda', 'los mecánicos no ven los indicadores');
   assert.equal((await req('GET', '/api/avisos', { user: 'meca' })).code, 403);
   assert.equal((await req('GET', '/api/admin/usuarios', { user: 'ofi' })).code, 403);

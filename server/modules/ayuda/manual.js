@@ -274,6 +274,32 @@ export const CAPITULOS = [
 
   // ---------------- Oficina y administración ----------------
   {
+    id: 'gestion', v: 'oa', icono: '🧾', t: 'Gestión (App de prueba)',
+    secciones: [
+      { t: 'Qué es', b: [
+        { p: 'Gestión es la parte de la App de prueba que copia GemiCar: clientes, vehículos, órdenes de trabajo, presupuestos, albaranes y facturas. Los datos se cargan desde la copia de GemiCar con el script importar_gemicar_prueba.ps1.' },
+        { ojo: 'Es una prueba: lo que se crea o cambia aquí no llega a GemiCar ni a la App Reyman. Las facturas solo se consultan; se siguen haciendo en GemiCar.' }
+      ] },
+      { t: 'Buscar', b: [
+        { lista: [
+          'Un solo buscador: matrícula (con o sin espacio), marca y modelo, bastidor, nombre del cliente, NIF, teléfono o número de OT o de documento.',
+          'Toca un resultado para abrir su ficha. Desde cada ficha se llega a las demás (vehículo ↔ cliente ↔ OT ↔ documentos).',
+          'OT abiertas: las OT sin cerrar agrupadas por situación.',
+          'Datos: cuántos registros hay cargados y cuándo fue la última carga.'
+        ] }
+      ] },
+      { t: 'Crear OT y presupuestos', b: [
+        { pasos: [
+          'Nueva OT: elige el vehículo (o créalo), pon los km, la avería y la situación. Se numera con la serie APP.',
+          'Presupuesto: desde la OT o el cliente pulsa «＋ Presupuesto». Añade mano de obra, líneas libres o artículos del catálogo de GemiCar.',
+          'Los totales se calculan como en GemiCar: por tipo de IVA, con el descuento especial de cabecera y el recargo de equivalencia si el cliente lo tiene.',
+          'Desde el presupuesto: «Marcar aceptado» y «Pasar a albarán».'
+        ] },
+        { ojo: 'Si cambias la situación de una OT que viene de GemiCar, la siguiente carga ya no la pisa en la App de prueba.' }
+      ] }
+    ]
+  },
+  {
     id: 'avisos', v: 'oa', icono: '🔔', t: 'Avisos',
     secciones: [
       { t: 'Cómo se organizan', b: [

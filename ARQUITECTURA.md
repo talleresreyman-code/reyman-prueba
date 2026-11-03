@@ -1,4 +1,6 @@
-# App Reyman · Arquitectura
+# App Reyman · Arquitectura (copia de PRUEBA)
+
+> Este repositorio es una **copia separada** de `reyman-app` para probar la gestión tipo GemiCar. Se instala en `/opt/reyman-prueba`, proyecto Docker `reyman-prueba`, puerto 3020, dominio `prueba.talleresreyman.es`, taller `prueba`. No comparte base de datos, volúmenes ni n8n con la App Reyman. Ver **PRUEBA.md**.
 
 Una sola aplicación para todo el taller. Cada persona entra con su PIN y ve los **módulos** que su **rol** le permite. Está preparada para dar servicio a **varios talleres**, cada uno con sus datos separados.
 
@@ -184,3 +186,10 @@ Todas las llamadas de n8n a la app llevan la cabecera `x-api-key`. Las llamadas 
 - Margen de recambios: coste de la línea de compra enlazada (LPAlbaranes) → precio medio del movimiento de almacén → precio medio de entrada del artículo; si el coste es más de 3 veces lo vendido, se marca como dudoso y no cuenta.
 - Coste de personal en `economia_personal` (por persona y mes; cruza con fichajes si tiene usuario). Los importes no van al historial.
 - Cobros y pagos pendientes salen con aviso hasta marcar en ⚙️ que GemiCar está al día (`config.economia.cobrosFiables`).
+
+## Gestión (solo en la App de prueba)
+- Módulo `gestion` (`server/modules/gestion/routes.js`, `web/modules/gestion.js`, cálculo compartido en `web/gestion-calculo.js`). Permisos `gestion.ver` y `gestion.editar` (administración y oficina; los mecánicos no lo ven).
+- Tablas `g_*` (migración 020): `g_clientes`, `g_vehiculos`, `g_vehiculo_clientes` (historial de propietarios), `g_ot`, `g_ot_trabajos`, `g_documentos` (P presupuesto, A albarán, F factura) y `g_documento_lineas`, `g_articulos`, `g_citas`, `g_catalogos`, `g_contadores` (serie APP), `g_importaciones`. Todo por `tenant_id`; `gemicar_id` + `origen` ('gemicar' | 'app').
+- Carga: `oficina2/importar_gemicar_prueba.ps1` (solo SELECT sobre GemiCar) → `POST /api/ingest/gestion/<tabla>[?tipo=]` con `x-api-key`, bloques de 2.000 filas, `INSERT … ON CONFLICT` (repetible). Tablas: catalogo, clientes, vehiculos, propietarios, ot, trabajos, articulos, documentos, lineas, citas.
+- Totales como `SP_RECALCULA_FACTURA` de GemiCar: por tipo de IVA, dto. especial de cabecera, recargo de equivalencia (tabla Iva de GemiCar si está cargada), redondeo por grupo. El servidor recalcula siempre lo que se guarda.
+- Desde la app: alta de clientes, vehículos (y cambio de propietario), OT (serie APP), presupuestos (crear, editar, aceptar, pasar a albarán). No se crean facturas. Si se cambia la situación o los datos de una OT de GemiCar, `editado_app` evita que la siguiente carga lo pise.
