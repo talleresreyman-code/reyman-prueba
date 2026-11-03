@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Fichaje · Reyman</title>
+<meta name="theme-color" content="#1F2732">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="robots" content="noindex">
+<link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;600;700;800&display=swap" rel="stylesheet">
+<link rel="icon" href="/img/icono-192.png">
+<style>
+:root{--bg:#1F2732;--card:#2a3442;--ink:#F2F3F5;--mut:#b4bac2;--line:#3a4656;--azul:#4f9bd6;--verde:#2fa36f;--rojo:#e05252;--ambar:#f0a73a}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:18px/1.4 Poppins,system-ui,sans-serif;-webkit-user-select:none;user-select:none}
+button{font:inherit;color:inherit;border:0;cursor:pointer}
+.app{max-width:900px;margin:0 auto;padding:20px 16px;min-height:100%;display:flex;flex-direction:column;gap:16px}
+.top{display:flex;justify-content:space-between;align-items:baseline;gap:12px}
+.top h1{margin:0;font-size:22px}.top .reloj{font-size:34px;font-weight:800;font-variant-numeric:tabular-nums}
+.top small{color:var(--mut)}
+.nombres{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:12px}
+.nombres button{background:var(--card);border-radius:16px;padding:22px 14px;font-weight:700;font-size:20px;text-align:center;border:2px solid transparent}
+.nombres button:active{border-color:var(--azul)}
+.panel{background:var(--card);border-radius:20px;padding:22px;display:flex;flex-direction:column;gap:18px;align-items:center}
+.panel h2{margin:0;font-size:28px}
+.pin{display:flex;gap:14px;justify-content:center}.pin i{width:22px;height:22px;border-radius:50%;border:2px solid var(--mut)}.pin i.on{background:var(--ink);border-color:var(--ink)}
+.teclado{display:grid;grid-template-columns:repeat(3,96px);gap:12px}
+.teclado button{height:80px;border-radius:16px;background:#38455a;font-size:30px;font-weight:700}
+.teclado button:active{background:var(--azul)}
+.estado{font-size:20px;color:var(--mut);text-align:center}.estado b{color:var(--ink);font-size:26px;display:block}
+.acciones{display:flex;gap:14px;flex-wrap:wrap;justify-content:center;width:100%}
+.acciones button{flex:1;min-width:180px;padding:26px 16px;border-radius:18px;font-size:24px;font-weight:800}
+.b-ent{background:var(--verde)}.b-sal{background:var(--rojo)}.b-pau{background:#55657c}
+.volver{background:none;color:var(--mut);text-decoration:underline;font-size:16px}
+.msg{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);background:#000c;padding:14px 22px;border-radius:14px;font-weight:600;max-width:90%;text-align:center}
+.ok{background:var(--verde)!important}.err{background:var(--rojo)!important}
+.vacio{text-align:center;color:var(--mut);padding:40px 10px}
+.hide{display:none!important}
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="top"><div><h1 id="taller">Fichaje de jornada</h1><small id="sub"></small></div><div class="reloj" id="reloj"></div></div>
+  <div id="vista"><div class="vacio">Cargando…</div></div>
+</div>
+<div class="msg hide" id="msg"></div>
+<script>
+(function () {
+  var CLAVE = 'rey_terminal';
+  if (location.hash.length > 5) { try { localStorage.setItem(CLAVE, location.hash.slice(1)); } catch (e) {} history.replaceState(null, '', '/terminal'); }
+  var token = ''; try { token = localStorage.getItem(CLAVE) || ''; } catch (e) {}
+  var $ = function (id) { return document.getElementById(id); };
+  var esc = function (s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); };
+  var hm = function (d) { return d ? new Date(d).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' }) : ''; };
+  var hhmm = function (m) { m = Math.round(m || 0); return Math.floor(m / 60) + ':' + ('0' + (m % 60)).slice(-2); };
+  var st = { usuarios: [], sel: null, pin: '', estado: null, timer: null };
+
+  function reloj() { $('reloj').textContent = new Date().toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' }); }
+  setInterval(reloj, 1000); reloj();
+
+  function msg(t, clase) { var m = $('msg'); m.textContent = t; m.className = 'msg ' + (clase || ''); clearTimeout(msg.t); msg.t = setTimeout(function () { m.className = 'msg hide'; }, 3500); }
+  function api(metodo, url, cuerpo) {
+    return fetch(url, { method: metodo, headers: Object.assign({ 'x-terminal': token }, cuerpo ? { 'Content-Type': 'application/json' } : {}), body: cuerpo ? JSON.stringify(cuerpo) : undefined })
+      .then(function (r) { return r.json().catch(function () { return { ok: false, error: 'Respuesta no válida' }; }); })
+      .catch(function () { return { ok: false, error: 'Sin conexión. Ficha desde tu móvil (se guarda sin red) o avisa a oficina.' }; });
+  }
+  // Vuelve sola a la lista tras 30 s sin tocar
+  function inactividad() { clearTimeout(st.timer); st.timer = setTimeout(lista, 30000); }
+
+  function lista() {
+    st.sel = null; st.pin = ''; st.estado = null; clearTimeout(st.timer);
+    $('vista').innerHTML = st.usuarios.length ? '<div class="nombres">' + st.usuarios.map(function (u) { return '<button data-u="' + u.id + '">' + esc(u.nombre) + '</button>'; }).join('') + '</div>' : '<div class="vacio">No hay trabajadores.</div>';
+  }
+  function pintarPin() {
+    inactividad();
+    var u = st.usuarios.filter(function (x) { return x.id === st.sel; })[0];
+    $('vista').innerHTML = '<div class="panel"><h2>' + esc(u.nombre) + '</h2><div>Escribe tu PIN</div><div class="pin">' + [0, 1, 2, 3].map(function (i) { return '<i class="' + (i < st.pin.length ? 'on' : '') + '"></i>'; }).join('') + '</div>' +
+      '<div class="teclado">' + [1, 2, 3, 4, 5, 6, 7, 8, 9].map(function (n) { return '<button data-n="' + n + '">' + n + '</button>'; }).join('') + '<button data-n="borrar">⌫</button><button data-n="0">0</button><button data-n="cancelar" style="font-size:18px">✕</button></div></div>';
+  }
+  function pintarEstado() {
+    inactividad();
+    var e = st.estado, b;
+    if (e.estado === 'fuera') b = '<button class="b-ent" data-t="entrada">▶ Entrar</button>';
+    else if (e.estado === 'dentro') b = '<button class="b-pau" data-t="inicio_pausa">⏸ Pausa</button><button class="b-sal" data-t="salida">⏹ Salir</button>';
+    else b = '<button class="b-ent" data-t="fin_pausa">▶ Vuelvo</button><button class="b-sal" data-t="salida">⏹ Salir</button>';
+    var txt = { fuera: 'Fuera', dentro: 'Trabajando', pausa: 'En pausa' }[e.estado];
+    $('vista').innerHTML = '<div class="panel"><h2>' + esc(e.nombre) + '</h2><div class="estado"><b>' + txt + '</b>' + (e.entrada ? 'Entrada ' + hm(e.entrada) + ' · ' : '') + 'hoy ' + hhmm(e.efectivas) + ' h</div><div class="acciones">' + b + '</div><button class="volver" data-n="cancelar">No soy yo / volver</button></div>';
+  }
+  function comprobarPin() {
+    api('POST', '/api/terminal/estado', { user_id: st.sel, pin: st.pin }).then(function (r) {
+      if (!r.ok) { st.pin = ''; msg(r.error || 'Error', 'err'); return pintarPin(); }
+      st.estado = r; pintarEstado();
+    });
+  }
+  function marcar(tipo) {
+    api('POST', '/api/terminal/marcar', { user_id: st.sel, pin: st.pin, tipo: tipo }).then(function (r) {
+      if (!r.ok) { msg(r.error || 'No se pudo fichar', 'err'); return lista(); }
+      var t = { entrada: 'Entrada', inicio_pausa: 'Pausa', fin_pausa: 'Vuelta', salida: 'Salida' }[tipo];
+      msg('✓ ' + r.nombre + ': ' + t + ' a las ' + hm(r.marcaje.ts) + (r.trabajoParado ? ' · trabajo parado' : ''), 'ok');
+      lista();
+    });
+  }
+
+  document.addEventListener('click', function (e) {
+    var t = e.target.closest('button'); if (!t) return;
+    if (t.dataset.u) { st.sel = Number(t.dataset.u); st.pin = ''; return pintarPin(); }
+    var n = t.dataset.n;
+    if (n === 'cancelar') return lista();
+    if (n === 'borrar') { st.pin = st.pin.slice(0, -1); return pintarPin(); }
+    if (n != null && st.pin.length < 4) { st.pin += n; pintarPin(); if (st.pin.length === 4) comprobarPin(); return; }
+    if (t.dataset.t) marcar(t.dataset.t);
+  });
+
+  function cargar() {
+    if (!token) { $('vista').innerHTML = '<div class="vacio">Esta tablet no está autorizada.<br>Desde la app: Jornada → Configuración → Autorizar tablet, y abre aquí el enlace que te dé.</div>'; return; }
+    api('GET', '/api/terminal/usuarios').then(function (r) {
+      if (!r.ok) { $('vista').innerHTML = '<div class="vacio">' + esc(r.error) + '</div>'; return; }
+      $('taller').textContent = r.taller; $('sub').textContent = 'Fichaje de jornada · ' + r.terminal;
+      st.usuarios = r.usuarios; if (!st.sel) lista();
+    });
+  }
+  cargar(); setInterval(function () { if (!st.sel) cargar(); }, 10 * 60000);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Registro de jornada · Consulta</title>
+<meta name="robots" content="noindex">
+<link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#F2F3F5;--card:#fff;--ink:#1F2732;--mut:#5d6672;--line:#dfe1e3;--acc:#005898;--rojo:#c62828;--rojoBg:#fdecec}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 Poppins,system-ui,sans-serif}
+.app{max-width:1100px;margin:0 auto;padding:20px 16px}
+h1{font-size:20px;margin:0 0 4px}small,.mut{color:var(--mut)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin:12px 0}
+input,select{font:inherit;border:1px solid var(--line);border-radius:8px;padding:9px 10px;background:#fff;color:var(--ink)}
+button,.bt{font:inherit;border:0;border-radius:8px;padding:10px 16px;background:var(--acc);color:#fff;font-weight:600;cursor:pointer;text-decoration:none;display:inline-block}
+.sec{background:#e8ecf1;color:var(--ink)}
+.fila{display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end}
+.fila label{display:grid;gap:3px;font-size:12px;color:var(--mut)}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{text-align:left;font-size:12px;color:var(--mut);padding:7px 8px;border-bottom:1px solid var(--line)}
+td{padding:7px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+td.n,th.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.scroll{overflow-x:auto}
+.err{background:var(--rojoBg);color:var(--rojo);padding:10px;border-radius:8px}
+.an{text-decoration:line-through;opacity:.6}
+.hide{display:none}
+</style>
+</head>
+<body>
+<div class="app">
+  <h1 id="tit">Registro de jornada · Acceso de la Inspección de Trabajo</h1>
+  <small id="sub">Consulta de solo lectura. Cada consulta y exportación queda registrada.</small>
+  <div id="vista"></div>
+</div>
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var esc = function (s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); };
+  var hm = function (d) { return d ? new Date(d).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' }) : ''; };
+  var hhmm = function (m) { m = Math.round(m || 0); var s = m < 0 ? '−' : ''; m = Math.abs(m); return s + Math.floor(m / 60) + ':' + ('0' + (m % 60)).slice(-2); };
+  var MARCA = { entrada: 'Entrada', inicio_pausa: 'Pausa', fin_pausa: 'Vuelta', salida: 'Salida' };
+  var hoy = new Date().toLocaleDateString('en-CA');
+  var st = { desde: hoy.slice(0, 8) + '01', hasta: hoy, user: '', yo: null };
+  function api(m, u, b) { return fetch(u, { method: m, credentials: 'same-origin', headers: b ? { 'Content-Type': 'application/json' } : {}, body: b ? JSON.stringify(b) : undefined }).then(function (r) { return r.json().catch(function () { return { ok: false, error: 'Error' }; }); }).catch(function () { return { ok: false, error: 'Sin conexión' }; }); }
+
+  function entrar(error) {
+    $('vista').innerHTML = '<div class="card"><form id="fEnt" class="fila"><label>Código de acceso<input name="codigo" autocomplete="off" placeholder="XXXX-XXXX-XXXX" style="letter-spacing:2px;text-transform:uppercase"></label><button>Entrar</button></form>' +
+      '<p class="mut" style="margin:10px 0 0">El código lo facilita la empresa. Es de un solo uso: tras entrar, el acceso dura hasta la fecha de caducidad indicada.</p>' + (error ? '<p class="err">' + esc(error) + '</p>' : '') + '</div>';
+    $('fEnt').onsubmit = function (e) { e.preventDefault(); api('POST', '/api/inspeccion/entrar', { codigo: e.target.codigo.value }).then(function (r) { r.ok ? inicio() : entrar(r.error); }); };
+  }
+  function q() { return 'desde=' + st.desde + '&hasta=' + st.hasta + (st.user ? '&user=' + st.user : ''); }
+  function inicio() {
+    api('GET', '/api/inspeccion/yo').then(function (r) {
+      if (!r.ok) return entrar();
+      st.yo = r;
+      $('tit').textContent = 'Registro de jornada · ' + r.taller;
+      $('sub').textContent = 'Acceso: ' + r.nombre + ' · válido hasta ' + new Date(r.hasta).toLocaleDateString('es-ES') + ' · solo lectura; cada consulta queda registrada.';
+      pintarFiltros(); informe();
+    });
+  }
+  function pintarFiltros() {
+    $('vista').innerHTML = '<div class="card fila"><label>Desde<input type="date" id="d" value="' + st.desde + '"></label><label>Hasta<input type="date" id="h" value="' + st.hasta + '"></label>' +
+      '<label>Trabajador<select id="u"><option value="">Todos</option>' + st.yo.trabajadores.map(function (t) { return '<option value="' + t.id + '"' + (String(t.id) === String(st.user) ? ' selected' : '') + '>' + esc(t.nombre) + (t.activo ? '' : ' (baja)') + '</option>'; }).join('') + '</select></label>' +
+      '<button id="ver">Ver</button><a class="bt sec" id="pdf">Descargar PDF</a><a class="bt sec" id="csv">Descargar Excel (CSV)</a><button class="sec" id="salir">Salir</button></div><div id="inf"></div>';
+    $('ver').onclick = function () { st.desde = $('d').value; st.hasta = $('h').value; st.user = $('u').value; enlaces(); informe(); };
+    $('salir').onclick = function () { api('POST', '/api/inspeccion/salir').then(function () { entrar(); }); };
+    enlaces();
+  }
+  function enlaces() { $('pdf').href = '/api/inspeccion/exportar.pdf?' + q(); $('csv').href = '/api/inspeccion/exportar.csv?' + q(); }
+  function informe() {
+    $('inf').innerHTML = '<p class="mut">Cargando…</p>';
+    api('GET', '/api/inspeccion/informe?' + q()).then(function (r) {
+      if (!r.ok) { if (/caducado/.test(r.error || '')) return entrar(r.error); $('inf').innerHTML = '<p class="err">' + esc(r.error) + '</p>'; return; }
+      $('inf').innerHTML = r.informe.map(function (p) {
+        return '<div class="card"><b>' + esc(p.nombre) + '</b> <small>· jornada ' + esc(p.tipoJornada) + ' · efectivas ' + hhmm(p.totales.efectivas) + ' · teóricas ' + hhmm(p.totales.teoricas) + ' · extra ' + hhmm(p.totales.extra) + '</small>' +
+          '<div class="scroll"><table><tr><th>Fecha</th><th>Entrada</th><th>Salida</th><th class="n">Pausas</th><th class="n">Efectivas</th><th class="n">Teóricas</th><th class="n">Extra</th><th>Marcajes</th><th>Correcciones</th></tr>' +
+          p.dias.map(function (d) {
+            return '<tr><td>' + d.dia.split('-').reverse().join('/') + '</td><td>' + hm(d.entrada) + '</td><td>' + hm(d.salida) + '</td><td class="n">' + hhmm(d.pausas) + '</td><td class="n">' + hhmm(d.efectivas) + '</td><td class="n">' + hhmm(d.teoricas) + '</td><td class="n">' + hhmm(d.extra) + '</td>' +
+              '<td>' + d.marcajes.map(function (m) { return '<span class="' + (m.anulado ? 'an' : '') + '">' + (MARCA[m.tipo] || m.tipo) + ' ' + hm(m.ts) + '</span>' + (m.corregido ? ' <small>(orig. ' + hm(m.original.ts) + ')</small>' : '') + (m.alta ? ' <small>(alta)</small>' : ''); }).join('<br>') + '</td>' +
+              '<td>' + d.correcciones.map(function (k) { return '<small>' + esc(k.accion) + ' · ' + esc(k.motivo) + ' · ' + esc(k.autor) + ' · ' + (k.conformidad ? (k.conformidad.conforme ? 'conforme' : 'NO conforme') : 'sin respuesta') + '</small>'; }).join('<br>') + '</td></tr>';
+          }).join('') + '</table></div></div>';
+      }).join('') || '<p class="mut">Sin datos.</p>';
+    });
+  }
+  inicio();
+})();
+</script>
+</body>
+</html>

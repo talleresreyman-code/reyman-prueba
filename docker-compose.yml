@@ -1,0 +1,49 @@
+# App Reyman · PRUEBA: copia separada de la App Reyman, con su propia base de datos y sus propios volúmenes.
+# No comparte nada con la app de producción (app.talleresreyman.es): otro proyecto, otro puerto (3020), otros volúmenes.
+# Se une a la red de n8n solo para que el Caddy que ya existe la publique en prueba.talleresreyman.es
+name: reyman-prueba
+services:
+  app:
+    build: .
+    image: reyman-prueba:latest
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://reyman:${POSTGRES_PASSWORD}@db:5432/reyman
+      PORT: "3000"
+    volumes:
+      - reyman-prueba-medios:/data/medios
+      # avisos con el vigilante de actualizaciones del servidor (deploy/vigilante.sh)
+      - ./deploy/estado:/data/actualizador
+    ports:
+      - "127.0.0.1:3020:3000"
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      default:
+      proxy:
+        aliases: [reyman-prueba]
+
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: reyman
+      POSTGRES_DB: reyman
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - reyman-prueba-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U reyman"]
+      interval: 5s
+      retries: 10
+
+networks:
+  proxy:
+    external: true
+    name: ${PROXY_NETWORK:-n8n_default}
+
+volumes:
+  reyman-prueba-db:
+  reyman-prueba-medios:

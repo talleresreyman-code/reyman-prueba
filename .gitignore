@@ -1,0 +1,7 @@
+node_modules
+.env
+*.log
+backups/
+deploy/estado/
+server/version.txt
+data/

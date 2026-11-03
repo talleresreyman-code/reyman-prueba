@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>App Reyman</title>
+<meta name="theme-color" content="#1F2732">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Reyman">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/img/icono.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/img/icono-192.png">
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body class="shell">
+<section id="login" class="hide">
+  <div class="logo" id="lLogo">TALLERES REYMAN</div>
+  <p id="lTit">¿Quién eres?</p>
+  <div id="lTablet" class="ltablet hide"></div>
+  <div class="gente" id="gente"></div>
+  <div id="pinBox" class="hide pinbox">
+    <div class="puntos" id="puntos"></div>
+    <div class="err" id="lErr"></div>
+    <div class="tecl" id="tecl"></div>
+    <button class="volver" id="volver">← Cambiar de persona</button>
+  </div>
+</section>
+
+<div id="app" class="hide">
+  <header>
+    <div class="marca" id="marca"><span id="marcaTxt">Reyman App</span><small id="modTit"></small></div>
+    <div class="quien" id="quien"></div>
+    <button class="ib" id="bAvisosPush" aria-label="Activar notificaciones" title="Notificaciones">🔔</button>
+    <button class="ib hide" id="bAyuda" aria-label="Ayuda" title="Ayuda">❓</button>
+    <button class="ib" id="bSalir" aria-label="Salir" title="Salir">⏻</button>
+  </header>
+  <div id="banner" class="banner hide"></div>
+  <main id="main"></main>
+  <nav class="tabs" id="tabs"></nav>
+</div>
+
+<div class="toast" id="toast"><span id="toastTxt"></span><button id="toastBtn" class="hide">Deshacer</button></div>
+<script type="module" src="/app.js"></script>
+</body>
+</html>
