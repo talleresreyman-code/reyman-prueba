@@ -22,6 +22,8 @@ docker compose stop app 2>/dev/null || true
 PSQL="docker compose exec -T db psql -U reyman -d reyman -q -v ON_ERROR_STOP=1"
 echo "→ Vaciando la base de la prueba y cargando la copia…"
 $PSQL -c "DROP SCHEMA public CASCADE; CREATE SCHEMA public;" >/dev/null
+# Los roles no van en la copia: fac_app (migración 083) tiene que existir antes de cargarla
+$PSQL -c "DO \$\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'fac_app') THEN CREATE ROLE fac_app NOLOGIN NOBYPASSRLS; END IF; END \$\$;" >/dev/null
 gunzip -c "$COPIA" | $PSQL >/dev/null
 echo "→ Desconectando todo lo que sale fuera…"
 $PSQL <<'SQL'
