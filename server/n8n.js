@@ -1,9 +1,10 @@
-// Llamadas de la app a n8n: un único webhook por taller (tenants.config.n8n.url + clave)
-export async function llamarN8n(tenant, tipo, datos) {
+// Llamadas de la app a n8n: un webhook por taller (tenants.config.n8n.url + clave).
+// «ruta» cambia el último tramo de la URL para ir a otro webhook del mismo n8n (p. ej. reyman-app-gmail).
+export async function llamarN8n(tenant, tipo, datos, { ruta = '' } = {}) {
   const c = (tenant.config || {}).n8n || {};
   if (!c.url) return { ok: false, error: 'La integración con n8n no está configurada' };
   try {
-    const r = await fetch(c.url, {
+    const r = await fetch(ruta ? c.url.replace(/[^/]+$/, ruta) : c.url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-reyman-app': c.clave || '' },
       body: JSON.stringify(Object.assign({}, datos, { tipo, taller: tenant.slug })),

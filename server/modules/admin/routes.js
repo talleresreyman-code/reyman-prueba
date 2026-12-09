@@ -7,10 +7,13 @@ import { requiere, requiereApiKey, auditar } from '../../auth.js';
 import { config } from '../../config.js';
 import { limpiarCacheTenants } from '../../tenants.js';
 import { all, one, q } from '../../db.js';
+import { registrarAjustes } from './ajustes.js';
+import { registrarApagado } from './apagado-gemicar.js';
+import { registrarCamposFichas } from './campos-fichas.js';
 import { anularDeUsuario } from '../tiempos/routes.js';
 import { borrarDeUsuario } from '../medios/routes.js';
 
-export const modulo = { id: 'admin', titulo: 'Ajustes', icono: 'settings', orden: 90, menu: true, permisos: ['admin.usuarios', 'admin.historial', 'admin.actualizar', 'admin.vigilante'] };
+export const modulo = { id: 'admin', titulo: 'Ajustes', icono: 'settings', orden: 90, menu: true, permisos: ['admin.usuarios', 'admin.historial', 'admin.actualizar', 'admin.vigilante', 'admin.taller', 'jornada.config', 'indicadores.config'] };
 
 // ---------- Versión ----------
 // server/version.txt lo escribe deploy/actualizar.sh antes de construir la imagen
@@ -30,8 +33,21 @@ const VERSION = (() => {
 })();
 export const version = () => VERSION;
 const archivoAct = n => path.join(config.actualizadorDir, n);
+// Copias de seguridad que hay en el servidor (las lista el vigilante en copias.txt cada minuto)
+// copia=<nombre>|<carpeta>|<bytes>|<fecha>|<versión>|<mensaje de esa versión>
+const leerCopias = () => String(leer(archivoAct('copias.txt')) || '').split(/\r?\n/).filter(l => l.startsWith('copia=')).map(l => {
+  const [nombre, carpeta, bytes, fecha, version, ...m] = l.slice(6).split('|');
+  return { nombre, tipo: carpeta === 'antes-de-restaurar' ? 'restaurar' : 'actualizar', bytes: Number(bytes) || 0, fecha: fecha || null, version: version || '', mensaje: m.join('|') };
+}).filter(c => /^reyman-[\w.-]+\.dump$/.test(c.nombre));
+const ocupado = () => {
+  const res = leerClaves(leer(archivoAct('resultado.txt')));
+  return fs.existsSync(archivoAct('pedido')) || fs.existsSync(archivoAct('restaurar')) || (res.estado === 'actualizando' && Date.now() - new Date(res.inicio).getTime() < 15 * 60000);
+};
 
 export function registrar(app) {
+  registrarAjustes(app);
+  registrarApagado(app);
+  registrarCamposFichas(app);
   // Usuario de prueba: deja limpio todo lo que ha hecho (solo para usuarios marcados como prueba)
   app.post('/api/admin/usuarios/:id/limpiar-prueba', { preHandler: requiere('admin.usuarios') }, async (req, reply) => {
     const u = await one('SELECT * FROM users WHERE id=$1 AND tenant_id=$2', [req.params.id, req.tenant.id]);
@@ -62,14 +78,20 @@ export function registrar(app) {
     const log = (leer(archivoAct('ultima.log')) || '').split('\n').slice(-25).join('\n');
     let visto = null; try { visto = fs.statSync(archivoAct('disponible.txt')).mtime; } catch (e) {}
     const actualizadorActivo = !!visto && Date.now() - visto.getTime() < 12 * 60000;
-    const pedido = fs.existsSync(archivoAct('pedido'));
+    const pedido = fs.existsSync(archivoAct('pedido')) || fs.existsSync(archivoAct('restaurar'));
+    const pedidoRestaurar = fs.existsSync(archivoAct('restaurar'));
+    // restaurar afecta a la base de datos entera (todos los talleres): solo desde el taller principal
+    const puedeRestaurar = req.tenant.slug === config.defaultTenant;
     return {
       ok: true, instalada: VERSION,
-      disponible: disp && !disp.error ? { commit: disp.commit, fecha: disp.fecha, mensaje: disp.mensaje, comprobado: disp.cuando, cambios: disp.cambios } : null,
+      disponible: disp && !disp.error ? { commit: disp.commit, fecha: disp.fecha, mensaje: disp.mensaje, comprobado: disp.cuando, cambios: disp.cambios, pruebas: disp.pruebas || null } : null,
       errorComprobar: disp && disp.error ? disp.error : null,
       alDia: !!(disp && disp.commit && disp.commit === VERSION.commit),
       actualizador: { activo: actualizadorActivo, visto },
-      pedido, ultima: res.estado ? { estado: res.estado, inicio: res.inicio, fin: res.fin, quien: res.quien, de: res.de, a: res.a, log } : null,
+      pedido, pedidoRestaurar, ultima: res.estado ? { accion: res.accion || 'actualizar', estado: res.estado, inicio: res.inicio, fin: res.fin, quien: res.quien, de: res.de, a: res.a, copia: res.copia || null, log } : null,
+      puedeRestaurar, copias: puedeRestaurar ? leerCopias() : [],
+      // prueba mensual de restauración de la copia (deploy/probar-copia-mensual.sh)
+      pruebaCopia: (pc => pc.estado ? { cuando: pc.cuando, estado: pc.estado, detalle: pc.detalle || '' } : null)(leerClaves(leer(archivoAct('prueba_copia.txt')))),
       forzar: ((req.tenant.config || {}).app || {}).forzarRecarga || null
     };
   });
@@ -77,10 +99,26 @@ export function registrar(app) {
   // Pedir al servidor que se actualice (lo hace el vigilante en el próximo minuto)
   app.post('/api/admin/actualizar', { preHandler: requiere('admin.actualizar') }, async (req, reply) => {
     if (!fs.existsSync(config.actualizadorDir)) return reply.code(409).send({ ok: false, error: 'El actualizador del servidor no está instalado todavía. Ejecuta una vez actualizar.sh en el servidor.' });
-    const res = leerClaves(leer(archivoAct('resultado.txt')));
-    if (res.estado === 'actualizando' && Date.now() - new Date(res.inicio).getTime() < 15 * 60000) return reply.code(409).send({ ok: false, error: 'Ya se está actualizando' });
+    if (ocupado()) return reply.code(409).send({ ok: false, error: 'Ya se está actualizando' });
     try { fs.writeFileSync(archivoAct('pedido'), req.user.nombre + '\n'); } catch (e) { return reply.code(500).send({ ok: false, error: 'No se pudo avisar al servidor' }); }
     await auditar(req.tenant.id, req.user.id, 'app_actualizar', { de: VERSION.commit });
+    return { ok: true };
+  });
+  // Volver a una copia anterior: base de datos y versión de la app de ese momento (lo hace deploy/restaurar.sh desde el vigilante)
+  app.post('/api/admin/restaurar', { preHandler: requiere('admin.actualizar') }, async (req, reply) => {
+    if (req.tenant.slug !== config.defaultTenant) return reply.code(403).send({ ok: false, error: 'Solo se puede restaurar desde el taller principal: la copia incluye todos los talleres' });
+    if (!fs.existsSync(config.actualizadorDir)) return reply.code(409).send({ ok: false, error: 'El actualizador del servidor no está instalado todavía. Ejecuta una vez actualizar.sh en el servidor.' });
+    const nombre = String((req.body || {}).copia || '');
+    const copia = leerCopias().find(c => c.nombre === nombre);
+    if (!copia) return reply.code(404).send({ ok: false, error: 'Esa copia ya no está en el servidor' });
+    if (ocupado()) return reply.code(409).send({ ok: false, error: 'El servidor ya está actualizando o restaurando' });
+    // facturación real (VERI*FACTU): con facturas reales posteriores a la copia no se vuelve atrás (D2)
+    const nFac = await one("SELECT count(*)::int AS n FROM fac_facturas WHERE entorno='prod' AND emitida_en > $1", [copia.fecha || new Date(0)]).catch(e => /does not exist|no existe/.test(e.message) ? { n: 0 } : { n: -1 });
+    if (nFac && nFac.n < 0) return reply.code(409).send({ ok: false, error: 'No se ha podido comprobar si hay facturas reales posteriores a esa copia: no se vuelve atrás' });
+    if (nFac && nFac.n > 0) return reply.code(409).send({ ok: false, error: 'Hay ' + nFac.n + ' facturas reales posteriores a esa copia: no se puede volver atrás (se perderían facturas ya enviadas a Hacienda)' });
+    try { fs.writeFileSync(archivoAct('restaurar'), 'copia=' + copia.nombre + '\nquien=' + String(req.user.nombre).replace(/[\r\n]/g, ' ') + '\n'); } catch (e) { return reply.code(500).send({ ok: false, error: 'No se pudo avisar al servidor' }); }
+    // queda en el historial de la copia de antes de restaurar (la base de datos restaurada no lo tendrá)
+    await auditar(req.tenant.id, req.user.id, 'app_restaurar', { copia: copia.nombre, version: copia.version, de: VERSION.commit });
     return { ok: true };
   });
   app.post('/api/admin/comprobar', { preHandler: requiere('admin.actualizar') }, async (req, reply) => {

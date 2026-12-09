@@ -36,7 +36,7 @@ export function codigoTotp(secreto, paso) {
 }
 export const pasoActual = (t = Date.now()) => Math.floor(t / 30000);
 // Acepta el código del intervalo actual y el de antes/después (relojes desajustados). Devuelve el paso usado o 0.
-function comprobarTotp(secreto, codigo, ultimo) {
+export function comprobarTotp(secreto, codigo, ultimo) {
   const p = pasoActual();
   for (const d of [0, -1, 1]) {
     const k = p + d;
@@ -86,10 +86,14 @@ async function sesionVerificada(req, reply, recordar) {
   await q('UPDATE users SET mfa_fallos=0, mfa_bloqueo=NULL, mfa_codigo=NULL, mfa_codigo_expira=NULL WHERE id=$1', [req.user.id]);
   if (recordar) await confiar(req, reply, req.user.id);
 }
-async function fallo(req, reply, msg) {
-  const f = (req.user.mfa_fallos || 0) + 1;
-  const bloq = f >= MAX_FALLOS;
-  await q('UPDATE users SET mfa_fallos=$1, mfa_bloqueo=$2 WHERE id=$3', [bloq ? 0 : f, bloq ? new Date(Date.now() + 15 * 60000) : null, req.user.id]);
+// Cuenta el intento ANTES de comprobar el código (de golpe, en la base): con muchas peticiones a la vez solo se prueban 5;
+// el 5.º ya deja bloqueado 15 min (acertar lo desbloquea en sesionVerificada). null = bloqueado.
+const reservarIntento = id => one(`UPDATE users SET
+    mfa_fallos = CASE WHEN mfa_bloqueo <= now() THEN 1 ELSE mfa_fallos + 1 END,
+    mfa_bloqueo = CASE WHEN mfa_bloqueo <= now() THEN NULL WHEN mfa_fallos + 1 >= $2 THEN now() + interval '15 minutes' ELSE mfa_bloqueo END
+  WHERE id=$1 AND (mfa_bloqueo IS NULL OR mfa_bloqueo <= now()) RETURNING mfa_fallos`, [id, MAX_FALLOS]);
+async function fallo(req, reply, intento, msg) {
+  const bloq = intento.mfa_fallos >= MAX_FALLOS;
   await auditar(req.tenant.id, req.user.id, bloq ? 'mfa_bloqueado' : 'mfa_fallido');
   return reply.code(401).send({ ok: false, error: bloq ? 'Demasiados intentos. Espera 15 minutos.' : msg || 'Código incorrecto' });
 }
@@ -138,15 +142,16 @@ export function registrar(app) {
   app.post('/api/2fa/configurar/confirmar', pend, async (req, reply) => {
     const u = req.user, b = req.body || {};
     if (u.mfa_activo_en && u.mfaPendiente) return reply.code(403).send({ ok: false, error: 'Primero verifica tu acceso' });
-    if (u.mfa_bloqueo && new Date(u.mfa_bloqueo) > new Date()) return reply.code(429).send({ ok: false, error: 'Demasiados intentos. Espera 15 minutos.' });
     const codigo = lim(b.codigo), metodo = b.metodo === 'correo' ? 'correo' : 'totp';
     if (!/^\d{6}$/.test(codigo)) return reply.code(400).send({ ok: false, error: 'El código tiene 6 números' });
+    const intento = await reservarIntento(u.id);
+    if (!intento) return reply.code(429).send({ ok: false, error: 'Demasiados intentos. Espera 15 minutos.' });
     let paso = 0;
     if (metodo === 'totp') {
       if (!u.mfa_secreto_nuevo) return reply.code(400).send({ ok: false, error: 'Empieza de nuevo la configuración' });
       paso = comprobarTotp(u.mfa_secreto_nuevo, codigo, 0);
-      if (!paso) return fallo(req, reply, 'Código incorrecto. Comprueba que la hora del móvil es automática.');
-    } else if (!codigoCorreoOk(u, codigo)) return fallo(req, reply, 'Código incorrecto o caducado');
+      if (!paso) return fallo(req, reply, intento, 'Código incorrecto. Comprueba que la hora del móvil es automática.');
+    } else if (!codigoCorreoOk(u, codigo)) return fallo(req, reply, intento, 'Código incorrecto o caducado');
     const rec = nuevosCodigosRecuperacion();
     await q(`UPDATE users SET mfa_metodo=$1, mfa_secreto=$2, mfa_secreto_nuevo=NULL, mfa_activo_en=now(), mfa_ultimo_paso=$3, mfa_recuperacion=$4 WHERE id=$5`,
       [metodo, metodo === 'totp' ? u.mfa_secreto_nuevo : null, paso, rec.map(huellaRec), u.id]);
@@ -164,7 +169,8 @@ export function registrar(app) {
     const u = req.user, b = req.body || {};
     if (!u.mfaPendiente) return { ok: true };
     if (!u.mfa_activo_en) return reply.code(400).send({ ok: false, error: 'Primero configura la verificación', configurar: true });
-    if (u.mfa_bloqueo && new Date(u.mfa_bloqueo) > new Date()) return reply.code(429).send({ ok: false, error: 'Demasiados intentos. Espera 15 minutos.' });
+    const intento = await reservarIntento(u.id);
+    if (!intento) return reply.code(429).send({ ok: false, error: 'Demasiados intentos. Espera 15 minutos.' });
     const codigo = lim(b.codigo).toUpperCase();
     let como = '';
     if (/^\d{6}$/.test(codigo)) {
@@ -180,7 +186,7 @@ export function registrar(app) {
         como = 'recuperacion';
       }
     }
-    if (!como) return fallo(req, reply);
+    if (!como) return fallo(req, reply, intento);
     await sesionVerificada(req, reply, b.recordar !== false);
     await auditar(req.tenant.id, u.id, 'mfa_ok', { como });
     return { ok: true, quedan: como === 'recuperacion' ? (u.mfa_recuperacion || []).length - 1 : undefined };

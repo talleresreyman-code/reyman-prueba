@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="robots" content="noindex">
+<title>Firma</title>
+<!-- 03/12/2026 · Firma por enlace (QR o WhatsApp): el cliente firma con el dedo en cualquier móvil, sin entrar en la app.
+     La clave va detrás de «#» (no viaja en la dirección ni queda en los registros del servidor). -->
+<style>
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#f3f4f6;color:#111}
+  main{max-width:720px;margin:0 auto;padding:14px;display:flex;flex-direction:column;gap:10px;min-height:100%}
+  h1{font-size:20px;margin:4px 0 0}
+  .taller{color:#555;font-size:14px}
+  .texto{white-space:pre-wrap;background:#fff;border-radius:12px;padding:10px 12px;font-size:15px;line-height:1.45;max-height:30vh;overflow:auto}
+  label{font-size:14px;color:#444}
+  input{width:100%;font-size:17px;padding:10px;border:1px solid #ccc;border-radius:10px;margin-top:4px}
+  .caja{position:relative;background:#fff;border:2px dashed #9aa3af;border-radius:12px;height:42vh;min-height:200px;touch-action:none}
+  .caja canvas{width:100%;height:100%;display:block;touch-action:none}
+  .linea{position:absolute;left:8%;right:8%;bottom:22%;border-bottom:1px solid #c7cbd1;pointer-events:none}
+  .pista{position:absolute;left:0;right:0;top:40%;text-align:center;color:#b0b6bf;font-size:16px;pointer-events:none}
+  .bts{display:flex;gap:8px}
+  button{font-size:17px;padding:14px;border-radius:12px;border:0;font-weight:700}
+  .bts button{flex:1}
+  .pri{background:#0b5394;color:#fff}.sec{background:#e5e7eb;color:#111}
+  button:disabled{opacity:.5}
+  .msg{background:#fff;border-radius:12px;padding:24px 16px;text-align:center;font-size:18px;line-height:1.5}
+  .err{color:#b91c1c;font-weight:600;min-height:1.2em;text-align:center}
+</style>
+</head>
+<body>
+<main id="m"><div class="msg">Cargando…</div></main>
+<script>
+(function () {
+  var tk = (location.hash || '').slice(1), m = document.getElementById('m');
+  var url = '/api/firma/enlace/' + encodeURIComponent(tk);
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
+  function fin(t) { m.innerHTML = '<div class="msg">' + t + '</div>'; }
+  if (!tk) return fin('Este enlace no está completo. Pide otro en el taller.');
+  fetch(url).then(function (r) { return r.json(); }).then(function (d) {
+    if (!d.ok) return fin(esc(d.error || 'Este enlace ya no vale.'));
+    document.title = 'Firma · ' + (d.taller || '');
+    m.innerHTML = '<div><div class="taller">' + esc(d.taller) + '</div><h1>' + esc(d.titulo || 'Firma del cliente') + '</h1></div>' +
+      (d.texto ? '<div class="texto">' + esc(d.texto) + '</div>' : '') +
+      '<label>Nombre de quien firma<input id="nom" value="' + esc(d.firmante) + '" autocomplete="name"></label>' +
+      '<div class="caja" id="caja"><div class="linea"></div><div class="pista" id="pista">Firma aquí con el dedo</div><canvas id="cv"></canvas></div>' +
+      '<div class="err" id="err"></div>' +
+      '<div class="bts"><button class="sec" id="bor">Borrar</button><button class="sec" id="can">Cancelar</button></div>' +
+      '<button class="pri" id="ok">✍️ Firmar</button>';
+    var cv = document.getElementById('cv'), g, pinta = false, hay = false, ult = null;
+    function medir() {
+      var r = cv.getBoundingClientRect(), k = window.devicePixelRatio || 1;
+      cv.width = Math.round(r.width * k); cv.height = Math.round(r.height * k);
+      g = cv.getContext('2d'); g.scale(k, k); g.lineWidth = 2.6; g.lineCap = 'round'; g.lineJoin = 'round'; g.strokeStyle = '#0a2a6b';
+      hay = false; document.getElementById('pista').style.display = '';
+    }
+    medir();
+    window.addEventListener('orientationchange', function () { setTimeout(medir, 300); });
+    function pos(e) { var r = cv.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; }
+    cv.addEventListener('pointerdown', function (e) { e.preventDefault(); cv.setPointerCapture(e.pointerId); pinta = true; ult = pos(e); g.beginPath(); g.moveTo(ult.x, ult.y); g.lineTo(ult.x + .1, ult.y + .1); g.stroke(); hay = true; document.getElementById('pista').style.display = 'none'; });
+    cv.addEventListener('pointermove', function (e) { if (!pinta) return; e.preventDefault(); var p = pos(e); g.beginPath(); g.moveTo(ult.x, ult.y); g.lineTo(p.x, p.y); g.stroke(); ult = p; });
+    ['pointerup', 'pointercancel', 'pointerleave'].forEach(function (t) { cv.addEventListener(t, function () { pinta = false; }); });
+    document.getElementById('bor').onclick = medir;
+    function enviar(cuerpo, ok) {
+      var bts = m.querySelectorAll('button'); for (var i = 0; i < bts.length; i++) bts[i].disabled = true;
+      fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(cuerpo) })
+        .then(function (r) { return r.json(); }).then(function (x) {
+          if (x.ok) return fin(ok);
+          document.getElementById('err').textContent = x.error || 'No se pudo enviar'; for (var i = 0; i < bts.length; i++) bts[i].disabled = false;
+        }).catch(function () { document.getElementById('err').textContent = 'Sin conexión. Inténtalo otra vez.'; for (var i = 0; i < bts.length; i++) bts[i].disabled = false; });
+    }
+    document.getElementById('can').onclick = function () { if (confirm('¿Cancelar la firma?')) enviar({ resultado: 'cancelada' }, 'Firma cancelada.'); };
+    document.getElementById('ok').onclick = function () {
+      if (!hay) { document.getElementById('err').textContent = 'Firma en el recuadro antes de pulsar Firmar.'; return; }
+      // la firma, recortada a su tamaño, en blanco y azul
+      var w = cv.width, h = cv.height, px = g.getImageData(0, 0, w, h).data, x0 = w, y0 = h, x1 = 0, y1 = 0;
+      for (var y = 0; y < h; y++) for (var x = 0; x < w; x++) if (px[(y * w + x) * 4 + 3] > 20) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+      var mg = 12; x0 = Math.max(0, x0 - mg); y0 = Math.max(0, y0 - mg); x1 = Math.min(w - 1, x1 + mg); y1 = Math.min(h - 1, y1 + mg);
+      var k = Math.min(1, 900 / (x1 - x0 + 1)), o = document.createElement('canvas');
+      o.width = Math.max(1, Math.round((x1 - x0 + 1) * k)); o.height = Math.max(1, Math.round((y1 - y0 + 1) * k));
+      var og = o.getContext('2d'); og.fillStyle = '#fff'; og.fillRect(0, 0, o.width, o.height);
+      og.drawImage(cv, x0, y0, x1 - x0 + 1, y1 - y0 + 1, 0, 0, o.width, o.height);
+      enviar({ firma: o.toDataURL('image/png'), firmante: document.getElementById('nom').value.trim() }, '✅ Firma enviada. Gracias.<br><small>Ya puedes cerrar esta página.</small>');
+    };
+  }).catch(function () { fin('Sin conexión. Vuelve a abrir el enlace.'); });
+})();
+</script>
+</body>
+</html>

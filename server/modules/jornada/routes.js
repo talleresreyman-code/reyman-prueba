@@ -7,18 +7,20 @@
 import crypto from 'node:crypto';
 import PDFDocument from 'pdfkit';
 import { all, one, q, pool } from '../../db.js';
-import { requiere, auditar, pinOk, sha256 as sha } from '../../auth.js';
+import { requiere, auditar, pinOk, reservarIntentoPin, pinBueno, sha256 as sha } from '../../auth.js';
 import { tiene } from '../../permisos.js';
 import { notificar } from '../../push.js';
 import { config } from '../../config.js';
 import { horaLocal, diaLocal, finDeJornada } from '../../horario.js';
-import { pararPorJornada } from '../tiempos/routes.js';
+import { pararPorJornada, empezarAdministracion } from '../tiempos/routes.js';
 import { TIPOS, MOTIVOS, contenidoMarcaje, contenidoCorreccion, encadenar, resumenDia, minutosTeoricos, turnoDelDia, hhmm, sha256 } from './calculo.js';
 import { configJornada, cargar, estadoActual, festivos } from './datos.js';
 import { crearExtras } from './extras.js';
+import { crearPuntualidad } from './puntualidad.js';
+import { llamarIA } from '../vigilante/routes.js';
 
 export const modulo = {
-  id: 'jornada', titulo: 'Jornada', icono: 'calendar', orden: 22, menu: true,
+  id: 'jornada', titulo: 'Jornada', icono: 'jornada', orden: 22, menu: true,
   permisos: ['jornada.ver_propio', 'jornada.ver_todos'],
   // Oculto hasta que se active; administración lo ve siempre para poder probarlo
   visible: (tenant, user) => configJornada(tenant).activo || (user.permisos || []).includes('*')
@@ -111,6 +113,8 @@ export async function marcar(tenant, user, tipo, { origen = 'app', tsDispositivo
   // El trabajo en marcha se para con la misma hora al hacer pausa o salir
   let trabajo = null;
   if (tipo === 'inicio_pausa' || tipo === 'salida') trabajo = await pararPorJornada(tenant.id, user.id, ts, tipo === 'salida' ? 'salida_jornada' : 'pausa_jornada', req);
+  let admin = null;
+  if (tipo === 'entrada' || tipo === 'fin_pausa') admin = await empezarAdministracion(tenant.id, user.id, ts, req).catch(() => null);
   const dia = diaLocal(ts);
   if (tsDisp && Math.abs(m.ts_servidor - tsDisp) > 10 * 60000) await incidencia(tenant.id, user.id, dia, 'desfase_offline', 'Fichado sin conexión: hora del móvil ' + hm(tsDisp) + ', llegó al servidor a las ' + hm(m.ts_servidor));
   if (tipo === 'entrada' && !(await finDeJornada(tenant, ts))) await incidencia(tenant.id, user.id, dia, 'fuera_de_horario', 'Entrada a las ' + hm(ts) + ' en día no laborable');
@@ -120,7 +124,7 @@ export async function marcar(tenant, user, tipo, { origen = 'app', tsDispositivo
     if (t && t.entrada && ts.getTime() > horaLocal(dia, t.entrada).getTime() + 10 * 60000) await incidencia(tenant.id, user.id, dia, 'llegada_tarde', 'Entrada a las ' + hm(ts) + '; su hora es las ' + t.entrada);
   }
   if (geoOk === false) await incidencia(tenant.id, user.id, dia, 'fuera_del_taller', 'Fichaje (' + tipo.replace('_', ' ') + ') a las ' + hm(ts) + ' fuera del taller');
-  return { ok: true, marcaje: { id: Number(m.id), tipo, ts }, trabajoParado: trabajo ? { mat: trabajo.matricula, linea: trabajo.linea_txt } : null, estado: (await estadoActual(tenant.id, user.id)).estado };
+  return { ok: true, marcaje: { id: Number(m.id), tipo, ts }, trabajoParado: trabajo ? { mat: trabajo.matricula, linea: trabajo.linea_txt } : null, administracion: !!admin, estado: (await estadoActual(tenant.id, user.id)).estado };
 }
 
 // ---------- Informe por persona y día ----------
@@ -259,6 +263,8 @@ async function trabajadores(tenantId, soloActivos = false) {
 // Permiso + módulo activado (mientras está oculto, solo administración puede usarlo para probar)
 const EXTRAS = crearExtras({ informe: (...a) => informe(...a), trabajadores: (...a) => trabajadores(...a) });
 export const extrasTareaDiaria = (...a) => EXTRAS.tareaDiaria(...a);
+const PUNT = crearPuntualidad({ informe: (...a) => informe(...a), trabajadores: (...a) => trabajadores(...a), calendarios: (...a) => calendarios(...a), llamarIA });
+export const puntualidadTarea = (...a) => PUNT.tarea(...a);
 
 function gate(permiso) {
   const base = requiere(permiso);
@@ -274,6 +280,7 @@ export function registrar(app) {
   const propio = gate('jornada.ver_propio');
   EXTRAS.registrar(app, { propio });
   const verTodos = gate('jornada.ver_todos');
+  PUNT.registrar(app, { verTodos });
   const corregir = gate('jornada.corregir');
   const exportarP = gate('jornada.exportar');
   const inspeccion = { preHandler: requiere('jornada.inspeccion') };
@@ -408,6 +415,11 @@ export function registrar(app) {
     await revisarDia(req.tenant.id, u.id, dia, req.user.id);
     if (anterior && nuevo && diaLocal(new Date(anterior.ts)) !== dia) await revisarDia(req.tenant.id, u.id, diaLocal(new Date(anterior.ts)), req.user.id);
     const txt = { alta: 'añadido', cambio: 'cambiado', anulacion: 'anulado' }[b.accion];
+    // Corrección de su propio registro: queda firmada como conforme por él mismo (no hay a quién avisar)
+    if (u.id === req.user.id) {
+      await q('INSERT INTO jornada_conformidades(tenant_id,correccion_id,user_id,conforme,comentario) VALUES ($1,$2,$3,true,$4)', [req.tenant.id, k.id, u.id, 'Corrección hecha por el propio trabajador']);
+      return { ok: true, id: Number(k.id), propia: true };
+    }
     notificar(req.tenant, { userIds: [u.id] }, { titulo: '🕘 Corrección en tu jornada', cuerpo: 'Se ha ' + txt + ' un fichaje del ' + dia.split('-').reverse().join('/') + '. Revísalo y dinos si estás conforme.', url: '/#/jornada', tag: 'jornada-corr-' + k.id }).catch(() => {});
     return { ok: true, id: Number(k.id) };
   });
@@ -617,14 +629,13 @@ export function registrar(app) {
     const u = await one(`SELECT u.*, r.permisos FROM users u JOIN roles r ON r.id=u.role_id WHERE u.tenant_id=$1 AND u.id=$2 AND u.activo`, [req.tenant.id, b.user_id]);
     if (!u || !tiene(u.permisos, 'jornada.fichar')) { reply.code(404).send({ ok: false, error: 'Usuario no válido' }); return null; }
     if (!u.pin_hash) { reply.code(409).send({ ok: false, error: 'Primero crea tu PIN entrando en la app desde tu móvil o desde oficina' }); return null; }
-    if (u.bloqueo_hasta && new Date(u.bloqueo_hasta) > new Date()) { reply.code(429).send({ ok: false, error: 'Demasiados intentos. Espera 15 minutos.' }); return null; }
+    const r = await reservarIntentoPin(u.id);
+    if (!r) { reply.code(429).send({ ok: false, error: 'Demasiados intentos. Espera 15 minutos.' }); return null; }
     if (!pinOk(String(b.pin || ''), u.pin_hash)) {
-      const f = u.pin_fallos + 1;
-      await q('UPDATE users SET pin_fallos=$1, bloqueo_hasta=$2 WHERE id=$3', [f >= 5 ? 0 : f, f >= 5 ? new Date(Date.now() + 15 * 60000) : null, u.id]);
-      await auditar(u.tenant_id, u.id, f >= 5 ? 'pin_bloqueado' : 'pin_fallido', { terminal: req.terminal.nombre });
+      await auditar(u.tenant_id, u.id, r.pin_fallos >= 5 ? 'pin_bloqueado' : 'pin_fallido', { terminal: req.terminal.nombre });
       reply.code(401).send({ ok: false, error: 'PIN incorrecto' }); return null;
     }
-    await q('UPDATE users SET pin_fallos=0, bloqueo_hasta=NULL WHERE id=$1', [u.id]);
+    await pinBueno(u.id);
     return u;
   }
   app.get('/api/terminal/usuarios', { preHandler: soloTerminal }, async req => {
@@ -645,32 +656,77 @@ export function registrar(app) {
 }
 
 // ---------- Tareas automáticas ----------
-// Recordatorio de fichar: si a los 5 min de su hora de entrada todavía no ha fichado, le llega una notificación (una vez al día)
-const recordados = new Set();
+// Recordatorios al trabajador (Ajustes → Personal → Recordatorios, config.recordatorios · 20/11/2026), cada minuto:
+//   entrada: X min después de su hora de entrada sin haber fichado (una vez al día)
+//   salida:  X min después de su hora de salida y sigue dentro (una vez)
+//   pausa:   lleva más de X min en pausa (una vez por pausa)
+//   trabajo: está dentro, fuera de pausa, sin ningún trabajo fichado (coche o actividad sin OT) desde hace X min;
+//            se repite cada Y min, como mucho Z veces al día. Solo a quien ficha trabajos (tiempos.fichar).
+// Solo con el registro de jornada activado. Lo enviado queda en recordatorios_enviados.
+// 04/12/2026 (José: «que se le recuerde constantemente si no está fichada la entrada, ninguna situación de trabajo, ningún
+// coche»): la entrada se repite cada `entradaRepetir` min durante su turno hasta que fiche, y el de trabajo cada `trabajoRepetir`
+// min sin límite (`trabajoMax` 0). No se avisa a quien tiene una ausencia ese día (vacaciones, baja… de Plan).
+export const RECORDATORIOS_BASE = { entrada: true, entradaMin: 5, entradaRepetir: 5, salida: true, salidaMin: 15, pausa: true, pausaMin: 45, trabajo: true, trabajoMin: 5, trabajoRepetir: 5, trabajoMax: 0 };
+export const configRecordatorios = t => Object.assign({}, RECORDATORIOS_BASE, ((t && t.config) || {}).recordatorios || {});
+async function yaEnviado(t, u, dia, tipo) { return one('SELECT n, ultimo FROM recordatorios_enviados WHERE tenant_id=$1 AND user_id=$2 AND dia=$3 AND tipo=$4', [t, u, dia, tipo]); }
+async function apuntar(t, u, dia, tipo) {
+  await q(`INSERT INTO recordatorios_enviados(tenant_id, user_id, dia, tipo) VALUES ($1,$2,$3,$4)
+    ON CONFLICT (tenant_id, user_id, dia, tipo) DO UPDATE SET n=recordatorios_enviados.n+1, ultimo=now()`, [t, u, dia, tipo]);
+}
 export async function recordarFichar(ahora = new Date()) {
   const tenants = await all("SELECT * FROM tenants WHERE activo AND (config->'jornada'->>'activo')::boolean IS TRUE");
-  const hoy = diaLocal(ahora);
+  const hoy = diaLocal(ahora), t0 = ahora.getTime();
   let n = 0;
   for (const t of tenants) {
+    const c = configRecordatorios(t);
+    if (!c.entrada && !c.salida && !c.pausa && !c.trabajo) continue;
     const ts = await trabajadores(t.id, true);
     if (!ts.length) continue;
     const cal = await calendarios(t.id, ts.map(u => u.id));
     const fest = await festivos(t.id);
+    const enviar = async (u, tipo, titulo, cuerpo, url = '/#/taller') => {
+      await notificar(t, { userIds: [u.id] }, { titulo, cuerpo, url, tag: 'recordar-' + tipo + '-' + hoy }).catch(() => {});
+      await apuntar(t.id, u.id, hoy, tipo); n++;
+    };
+    const ausentes = new Set((await all(`SELECT user_id FROM indicadores_ausencias WHERE tenant_id=$1 AND $2::date BETWEEN desde AND hasta AND hora_desde IS NULL`, [t.id, hoy]).catch(() => [])).map(r => Number(r.user_id)));
     for (const u of ts) {
+      if (ausentes.has(Number(u.id))) continue;
       const tu = turnoDelDia(cal[u.id], hoy, fest);
-      if (!tu || !tu.entrada) continue;
-      const desde = horaLocal(hoy, tu.entrada).getTime() + 5 * 60000;
-      if (ahora.getTime() < desde || ahora.getTime() > desde + 55 * 60000) continue;
-      const clave = t.id + '|' + u.id + '|' + hoy;
-      if (recordados.has(clave)) continue;
-      const hay = await one('SELECT 1 FROM jornada_marcajes WHERE tenant_id=$1 AND user_id=$2 AND ts >= $3 LIMIT 1', [t.id, u.id, horaLocal(hoy, 0)]);
-      recordados.add(clave);
-      if (hay) continue;
-      await notificar(t, { userIds: [u.id] }, { titulo: '🕘 ¿Has fichado la entrada?', cuerpo: 'Hoy entras a las ' + tu.entrada + '. Ficha la entrada en la app o en la tablet.', url: '/#/taller', tag: 'jornada-recordar-' + hoy }).catch(() => {});
-      n++;
+      const ini = tu && tu.entrada ? horaLocal(hoy, tu.entrada).getTime() : null, fin = tu && tu.salida ? horaLocal(hoy, tu.salida).getTime() : null;
+      const e = await estadoActual(t.id, u.id, ahora);
+      const desde = e.ultimo ? new Date(e.ultimo.ts).getTime() : null;
+      // entrada: entre X y X+55 min después de su hora sin ningún fichaje hoy
+      if (c.entrada && ini && !e.marcajes.length && t0 >= ini + c.entradaMin * 60000 && t0 <= (fin || ini + 60 * 60000)) {
+        const r = await yaEnviado(t.id, u.id, hoy, 'entrada'), rep = Number(c.entradaRepetir) || 0;
+        if (!r || (rep > 0 && t0 - new Date(r.ultimo).getTime() >= rep * 60000))
+          await enviar(u, 'entrada', '🕘 No has fichado la entrada', 'Hoy entras a las ' + tu.entrada + '. Sin la entrada no cuenta ningún trabajo ni ningún coche: ficha la entrada en la app o en la tablet.');
+        continue;
+      }
+      if (e.estado === 'fuera') continue;
+      // salida: sigue dentro X min después de su hora de salida (hasta 3 h después)
+      if (c.salida && fin && t0 >= fin + c.salidaMin * 60000 && t0 <= fin + 3 * 3600e3 && !await yaEnviado(t.id, u.id, hoy, 'salida')) {
+        await enviar(u, 'salida', '🏁 ¿Has fichado la salida?', 'Tu turno acababa a las ' + tu.salida + ' y sigues dentro. Si ya te has ido, ficha la salida.');
+        continue;
+      }
+      // pausa: una vez por pausa (la clave lleva la hora de inicio)
+      if (e.estado === 'pausa') {
+        const k = 'pausa:' + desde;
+        if (c.pausa && desde && t0 - desde >= c.pausaMin * 60000 && !await yaEnviado(t.id, u.id, hoy, k))
+          await enviar(u, k, '☕ ¿Sigues en pausa?', 'Llevas ' + Math.round((t0 - desde) / 60000) + ' min en pausa. Si ya has vuelto, ficha «Vuelvo».');
+        continue;
+      }
+      // trabajo: dentro de su turno, sin trabajo en marcha desde hace X min
+      if (!c.trabajo || !tiene(u.permisos, 'tiempos.fichar')) continue;
+      if (fin && t0 > fin - 10 * 60000) continue;
+      if (await one('SELECT 1 FROM fichajes WHERE tenant_id=$1 AND user_id=$2 AND fin IS NULL AND NOT anulado', [t.id, u.id])) continue;
+      const ult = await one('SELECT max(fin) AS fin FROM fichajes WHERE tenant_id=$1 AND user_id=$2 AND NOT anulado AND fin >= $3', [t.id, u.id, horaLocal(hoy, 0)]);
+      const libreDesde = Math.max(desde || 0, ult && ult.fin ? new Date(ult.fin).getTime() : 0);
+      if (!libreDesde || t0 - libreDesde < c.trabajoMin * 60000) continue;
+      const r = await yaEnviado(t.id, u.id, hoy, 'trabajo');
+      if (r && ((Number(c.trabajoMax) > 0 && r.n >= c.trabajoMax) || t0 - new Date(r.ultimo).getTime() < c.trabajoRepetir * 60000)) continue;
+      await enviar(u, 'trabajo', '⏱️ No estás fichando ningún trabajo', 'Llevas ' + Math.round((t0 - libreDesde) / 60000) + ' min sin fichar. Ficha el coche en el que estás o una actividad sin OT.');
     }
   }
-  if (recordados.size > 5000) recordados.clear();
   return n;
 }
 

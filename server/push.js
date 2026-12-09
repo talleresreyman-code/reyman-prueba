@@ -3,6 +3,7 @@ import { all, q } from './db.js';
 import { config } from './config.js';
 import { tiene } from './permisos.js';
 import { esHorarioLaboral } from './horario.js';
+import { enviarNativo } from './push-apns.js';
 
 const activo = !!(config.vapidPublic && config.vapidPrivate);
 if (activo) webpush.setVapidDetails(config.vapidSubject, config.vapidPublic, config.vapidPrivate);
@@ -23,7 +24,9 @@ async function enviarA(subs, payload) {
  * Los usuarios con config.solo_horario=true solo la reciben en horario laboral (desconexión digital).
  */
 export async function notificar(tenant, filtro, payload) {
-  if (!activo) return 0;
+  // la notificación de un aviso abre ese aviso con sus botones (no la lista entera)
+  const av = /^aviso-(\d+)$/.exec(String(payload.tag || ''));
+  if (av && (!payload.url || payload.url === '/#/avisos')) payload = { ...payload, url: '/#/avisos/' + av[1] };
   const users = await all(`SELECT u.id, u.config, r.permisos FROM users u JOIN roles r ON r.id=u.role_id WHERE u.tenant_id=$1 AND u.activo`, [tenant.id]);
   let laboral = null;
   const ids = [];
@@ -38,6 +41,9 @@ export async function notificar(tenant, filtro, payload) {
     ids.push(u.id);
   }
   if (!ids.length) return 0;
-  const subs = await all('SELECT * FROM push_subs WHERE user_id = ANY($1)', [ids]);
-  return enviarA(subs, payload);
+  let n = 0;
+  if (activo) n += await enviarA(await all('SELECT * FROM push_subs WHERE user_id = ANY($1)', [ids]), payload);
+  // app instalada «Reyman» en iPhone/iPad (APNs): dentro de la app no hay Web Push
+  n += await enviarNativo(ids, payload).catch(() => 0);
+  return n;
 }

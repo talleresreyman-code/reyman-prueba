@@ -1,0 +1,16 @@
+{
+  "name": "Revisiones Reyman",
+  "short_name": "Revisiones",
+  "description": "Inspección visual de vehículos de Talleres Reyman",
+  "id": "/revisiones/",
+  "start_url": "/revisiones/",
+  "scope": "/revisiones/",
+  "display": "standalone",
+  "background_color": "#1F2732",
+  "theme_color": "#1F2732",
+  "icons": [
+    { "src": "/revisiones/icono.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
+    { "src": "/revisiones/icono-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/revisiones/icono-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}

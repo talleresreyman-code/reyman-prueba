@@ -10,9 +10,25 @@ pg.types.setTypeParser(1082, v => v);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const pool = new pg.Pool({ connectionString: config.databaseUrl, max: 10 });
 
-export const q = (text, params) => pool.query(text, params);
-export const one = async (text, params) => (await pool.query(text, params)).rows[0] || null;
-export const all = async (text, params) => (await pool.query(text, params)).rows;
+// Apunta en el registro del servidor un fallo, como mucho una vez cada 10 min por sitio
+const fallosVistos = new Map();
+function apuntarFallo(donde, e) {
+  const ahora = Date.now();
+  if (ahora - (fallosVistos.get(donde) || 0) > 600000) { fallosVistos.set(donde, ahora); console.error('[consulta fallida] ' + donde + ': ' + (e && e.message || e)); }
+}
+// Toda consulta que falla queda apuntada (con el principio de la consulta como sitio), aunque quien la llama siga con un valor
+// vacío en silencio (.catch(() => [])). Los duplicados (23505) no: muchas altas los esperan y siguen. El error se sigue lanzando igual.
+const consulta = (text, params) => pool.query(text, params).catch(e => {
+  if (e && e.code !== '23505') apuntarFallo(String(text).replace(/\s+/g, ' ').trim().slice(0, 70), e);
+  throw e;
+});
+export const q = (text, params) => consulta(text, params);
+export const one = async (text, params) => (await consulta(text, params)).rows[0] || null;
+export const all = async (text, params) => (await consulta(text, params)).rows;
+
+// Para las consultas que, si fallan, siguen con un valor vacío (la pantalla sale sin ese dato): que quede apuntado con un nombre
+// claro del sitio. Uso: .catch(siFalla('tablero: recepciones', []))
+export const siFalla = (donde, valor) => e => { apuntarFallo(donde, e); return valor; };
 
 // Aplica en orden las migraciones de server/migrations que aún no se han aplicado
 export async function migrate(log = console.log) {

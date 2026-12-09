@@ -1,6 +1,5 @@
-# App Reyman · PRUEBA: copia separada de la App Reyman, con su propia base de datos y sus propios volúmenes.
-# No comparte nada con la app de producción (app.talleresreyman.es): otro proyecto, otro puerto (3020), otros volúmenes.
-# Se une a la red de n8n solo para que el Caddy que ya existe la publique en prueba.talleresreyman.es
+# App Reyman · PRUEBA: el mismo código que la App Reyman, con su propia base de datos y volúmenes, puerto 3020.
+# Se une a la red de n8n solo para que el Caddy la publique en prueba.talleresreyman.es. No tiene n8n configurado.
 name: reyman-prueba
 services:
   app:

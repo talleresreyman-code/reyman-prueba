@@ -19,6 +19,13 @@ export function pinOk(pin, guardado) {
   return crypto.timingSafeEqual(c, Buffer.from(h, 'hex'));
 }
 export const pinValido = pin => /^\d{4,6}$/.test(String(pin || ''));
+// Cuenta el intento ANTES de comprobar el PIN (de golpe, en la base): con muchas peticiones a la vez solo se prueban 5;
+// el 5.º ya deja el usuario bloqueado 15 min (un PIN bueno lo desbloquea con pinBueno). null = bloqueado.
+export const reservarIntentoPin = id => one(`UPDATE users SET
+    pin_fallos = CASE WHEN bloqueo_hasta <= now() THEN 1 ELSE pin_fallos + 1 END,
+    bloqueo_hasta = CASE WHEN bloqueo_hasta <= now() THEN NULL WHEN pin_fallos + 1 >= 5 THEN now() + interval '15 minutes' ELSE bloqueo_hasta END
+  WHERE id=$1 AND (bloqueo_hasta IS NULL OR bloqueo_hasta <= now()) RETURNING pin_fallos`, [id]);
+export const pinBueno = id => q('UPDATE users SET pin_fallos=0, bloqueo_hasta=NULL WHERE id=$1', [id]);
 
 // Con tabletId: sesión de la tablet del taller (corta y solo una abierta por tablet)
 export async function crearSesion(userId, userAgent, mfaOk = false, { tabletId = null, horas = null } = {}) {
@@ -26,25 +33,79 @@ export async function crearSesion(userId, userAgent, mfaOk = false, { tabletId =
   const expira = new Date(Date.now() + (horas ? horas * 36e5 : config.sessionDays * 864e5));
   if (tabletId) await q('DELETE FROM sessions WHERE tablet_id=$1', [tabletId]);
   await q('INSERT INTO sessions(user_id, token_hash, expires_at, user_agent, mfa_ok, tablet_id) VALUES ($1,$2,$3,$4,$5,$6)', [userId, sha256(token), expira, String(userAgent || '').slice(0, 200), !!mfaOk, tabletId]);
-  // máximo 5 sesiones por usuario
-  await q('DELETE FROM sessions WHERE user_id=$1 AND id NOT IN (SELECT id FROM sessions WHERE user_id=$1 ORDER BY created_at DESC LIMIT 5)', [userId]);
+  // máximo 10 sesiones por usuario (móvil, ordenador, app «Reyman», app Diag, tablet…)
+  await q('DELETE FROM sessions WHERE user_id=$1 AND id NOT IN (SELECT id FROM sessions WHERE user_id=$1 ORDER BY created_at DESC LIMIT 10)', [userId]);
   return { token, expira };
 }
 
-export function ponerCookie(reply, token, expira) {
-  reply.setCookie(COOKIE, token, { path: '/', httpOnly: true, sameSite: 'lax', secure: config.cookieSecure, expires: expira });
+// Dominio compartido para la cookie (p. ej. .talleresreyman.es) si la petición llega por un subdominio suyo
+export function dominioCookie(req) {
+  const d = String(config.cookieDomain || '').replace(/^\./, '').toLowerCase();
+  if (!d || !req) return undefined;
+  const host = String(req.headers.host || '').split(':')[0].toLowerCase();
+  return host === d || host.endsWith('.' + d) ? '.' + d : undefined;
+}
+
+export function ponerCookie(reply, token, expira, req = null) {
+  const domain = dominioCookie(req);
+  // Con dominio común, se borra a la vez la cookie antigua «solo de este subdominio»: si quedara una vieja con el mismo
+  // nombre, el navegador mandaría las dos y la app podría quedarse con la caducada (vuelta a «¿Quién eres?» tras el PIN)
+  if (domain) reply.clearCookie(COOKIE, { path: '/' });
+  reply.setCookie(COOKIE, token, { path: '/', httpOnly: true, sameSite: 'lax', secure: config.cookieSecure, expires: expira, ...(domain ? { domain } : {}) });
+}
+
+// Todas las cookies de sesión que manda el navegador (puede mandar varias con el mismo nombre: de este subdominio y del común)
+export function tokensSesion(req) {
+  const out = [];
+  for (const parte of String((req && req.headers && req.headers.cookie) || '').split(';')) {
+    const i = parte.indexOf('='); if (i < 0) continue;
+    if (parte.slice(0, i).trim() !== COOKIE) continue;
+    let v = parte.slice(i + 1).trim(); try { v = decodeURIComponent(v); } catch (e) { }
+    if (v && !out.includes(v)) out.push(v);
+  }
+  const c = req && req.cookies && req.cookies[COOKIE];
+  if (c && !out.includes(c)) out.unshift(c);
+  return out;
+}
+
+export function quitarCookie(reply, req) {
+  reply.clearCookie(COOKIE, { path: '/' });
+  const domain = dominioCookie(req);
+  if (domain) reply.clearCookie(COOKIE, { path: '/', domain });
 }
 
 // Carga el usuario de la sesión (si la hay) en req.user
 export async function cargarUsuario(req) {
-  const token = req.cookies && req.cookies[COOKIE];
-  if (!token) return null;
+  // Si el navegador manda varias cookies de sesión, vale la primera que sea una sesión abierta
+  const tokens = tokensSesion(req);
+  if (!tokens.length) return null;
+  for (const token of tokens) {
+    const u = await usuarioDeToken(req, token);
+    if (u) { req.tokenSesion = token; return u; }
+  }
+  return null;
+}
+async function usuarioDeToken(req, token) {
   // una sesión de tablet deja de valer en cuanto se quita la tablet en Ajustes
-  const u = await one(`SELECT u.*, r.clave AS rol, r.nombre AS rol_nombre, r.permisos, s.id AS sesion_id, s.mfa_ok, s.tablet_id, t.nombre AS tablet_nombre, t.inactividad AS tablet_inactividad
+  const u = await one(`SELECT u.*, r.clave AS rol, r.nombre AS rol_nombre, r.permisos, s.id AS sesion_id, s.expires_at AS sesion_expira, s.mfa_ok, s.tablet_id, t.nombre AS tablet_nombre, t.inactividad AS tablet_inactividad
     FROM sessions s JOIN users u ON u.id=s.user_id JOIN roles r ON r.id=u.role_id LEFT JOIN tablets t ON t.id=s.tablet_id
     WHERE s.token_hash=$1 AND s.expires_at>now() AND u.activo AND u.tenant_id=$2 AND (s.tablet_id IS NULL OR t.activo)`, [sha256(token), req.tenant.id]);
   if (u) u.mfaPendiente = necesitaMfa(req.tenant, u) && !u.mfa_ok;
+  if (u) await aplicarVista(req, u);
   return u;
+}
+
+// Vista MEC (30/11/2026): administración y oficina pueden ver la app como un mecánico sin cambiar de usuario
+// (botón «ADM · MEC» de la barra; el navegador manda la cabecera x-vista: mec). Solo quita permisos: se queda con los
+// que tiene a la vez su rol y el rol «mecanico» del taller. La tablet y los mecánicos no cambian.
+export const puedeVistaMec = u => !!u && !u.tablet_id && u.rol !== 'mecanico' && tiene(u.permisosReales || u.permisos, 'tiempos.fichar');
+async function aplicarVista(req, u) {
+  u.permisosReales = u.permisos;
+  if (String(req.headers['x-vista'] || '') !== 'mec' || !puedeVistaMec(u)) return;
+  const r = await one("SELECT permisos FROM roles WHERE tenant_id=$1 AND clave='mecanico'", [req.tenant.id]);
+  const mec = (r && Array.isArray(r.permisos)) ? r.permisos : [];
+  u.permisos = mec.filter(p => tiene(u.permisosReales, p));
+  u.vista = 'mec';
 }
 
 // Verificación en dos pasos: la necesitan quienes gestionan usuarios o datos del personal (administración y oficina).

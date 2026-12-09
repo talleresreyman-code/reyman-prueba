@@ -12,12 +12,13 @@ export const CONFIG_BASE = {
       "16": ["10 ACABADO / ENTREGAR", "#800080"], "17": ["11 FACTURAR FIN DE MES", "#5E005E"], "18": ["12 FACTURAR S92", "#800040"],
       "19": ["13 POSTVENTA", "#FF0080"], "20": ["14 PRE ENVIADO", "#C16100"], "21": ["141 PRE NO ACEPTADO", "#804000"],
       "22": ["041 REV PRESUPUESTO", "#E08A2E"], "23": ["15 VEHÍCULOS TALLER", "#00AEAE"], "24": ["16 CERRADOS", "#000000"],
-      "25": ["03 CITA CONFIRMADA", "#346969"], "26": ["061 PARADO / PRESU ENVIADO", "#8C8C8C"]
+      "25": ["03 CITA CONFIRMADA", "#346969"], "26": ["061 VEH PARADO/ PRESU ENVIADO", "#8C8C8C"], "27": ["081 TREND CARS / INFORME", "#0E7490"]
     },
     grupos: [
       { k: 'rep', t: 'En reparación', s: ['7', '8', '9', '10', '11'] },
       { k: 'par', t: 'Parados', s: ['6', '12', '13', '22', '26'], parados: true },
       { k: 'pru', t: 'En prueba / lavado', s: ['14'] },
+      { k: 'trend', t: 'Trend Cars / informe', s: ['27'], fuera: true }, // no está en el taller: solo carga de oficina (informe)
       { k: 'aca', t: 'Acabados', s: ['15', '16'] },
       { k: 'hoy', t: 'Entran hoy', s: ['2', '3', '4', '5', '25'], hoy: true }
     ]

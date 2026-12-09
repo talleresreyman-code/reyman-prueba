@@ -1,16 +1,19 @@
 // Vigilante IA: revisa la app por sectores con reglas fijas (sin coste) y usa la IA solo para redactar
 // el resumen del día y el informe semanal, con topes de gasto diario y mensual.
 // Se configura en Ajustes → Vigilante IA (tenants.config.vigilante). Lo lanza index.js cada 5 minutos.
+import fs from 'node:fs';
+import path from 'node:path';
+import { config } from '../../config.js';
 import { all, one, q } from '../../db.js';
 import { requiere, auditar } from '../../auth.js';
-import { esHorarioLaboral, diaLocal } from '../../horario.js';
+import { esHorarioLaboral, diaLocal, diasLaborables, festivosDe } from '../../horario.js';
 import { limpiarCacheTenants } from '../../tenants.js';
 
 export const modulo = { id: 'vigilante', titulo: 'Vigilante IA', icono: 'shield', orden: 95, menu: false, permisos: ['admin.vigilante'] };
 
 // ---------- Configuración ----------
 export const SECTORES = {
-  sistema: { t: 'Salud del sistema', d: 'Flujos de n8n que fallan o han dejado de ejecutarse, datos de GemiCar que no llegan, avisos urgentes sin atender y avisos acumulados.', ia: false },
+  sistema: { t: 'Salud del sistema', d: 'Flujos de n8n que fallan o han dejado de ejecutarse, copia de seguridad que lleva más de 36 horas sin guardarse, datos de GemiCar que no llegan, avisos urgentes sin atender y avisos acumulados.', ia: false },
   ot: { t: 'OT atascadas', d: 'Coches esperando recambio, parados, sin presupuesto, acabados sin avisar o sin recoger, sin mecánico o con la entrega prevista pasada.', ia: false },
   fichajes: { t: 'Fichajes por trabajo', d: 'Mecánicos sin fichar a media mañana y trabajos que se pasan mucho del tiempo previsto.', ia: false },
   resumen: { t: 'Resumen del día (IA)', d: 'Cada mañana, un resumen corto en «Para saber hoy»: coches previstos, retrasos y lo que conviene mirar.', ia: true },
@@ -73,7 +76,8 @@ const nomSit = (tenant, id) => ((((tenant.config || {}).taller || {}).situacione
 // ---------- Reglas (sin IA, sin coste) ----------
 async function reglasSistema(tenant) {
   const h = [];
-  if (await esHorarioLaboral(tenant)) {
+  // 01/12/2026: con GemiCar apagado ya no se esperan sus listados (no avisa de que no llegan)
+  if (!((tenant.config || {}).gemicar || {}).apagado && await esHorarioLaboral(tenant)) {
     for (const [clave, max, nombre] of [['ots_abiertas', 20, 'las OT abiertas'], ['ots_trabajos', 30, 'los trabajos de las OT']]) {
       const d = await one('SELECT recibido_en FROM datasets WHERE tenant_id=$1 AND clave=$2', [tenant.id, clave]);
       if (!d) continue;
@@ -92,6 +96,18 @@ async function reglasSistema(tenant) {
       if (f.tipo === 'parado') h.push({ clave: 's.flujo_parado:' + f.id, regla: 's.flujo_parado', titulo: 'Flujo programado sin ejecutarse · ' + f.nombre, detalle: `«${f.nombre}» está activo y programado, pero ${cuando ? 'no se ejecuta desde el ' + cuando : 'no tiene ninguna ejecución'}. Si ya no hace falta, conviene apagarlo.` });
     }
   }
+  // Copia de seguridad fuera del servidor: n8n («App Reyman · copia diaria a OneDrive») manda el dataset copia_ok cada vez que
+  // guarda una. Más de 36 h sin ninguna = aviso (también si el flujo ni siquiera llega a ejecutarse). Empieza a vigilar con la primera.
+  const co = await one("SELECT recibido_en FROM datasets WHERE tenant_id=$1 AND clave='copia_ok'", [tenant.id]);
+  if (co) {
+    const horas = (Date.now() - new Date(co.recibido_en).getTime()) / 36e5;
+    if (horas > 36) h.push({ clave: 's.copia', regla: 's.copia', titulo: 'Sin copia de seguridad fuera del servidor', detalle: `Hace ${Math.round(horas)} h que no se guarda ninguna copia de la app en OneDrive (la última, el ${new Date(co.recibido_en).toLocaleString('es-ES', { timeZone: ZONA, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}). Si el servidor se estropeara, se perdería lo de estos días. Avisa para revisarlo cuanto antes.` });
+  }
+  // Prueba mensual de restauración de la copia (deploy/probar-copia-mensual.sh): si falla, aviso. Solo en el taller principal (la copia es de todo el servidor).
+  if (tenant.slug === config.defaultTenant) {
+    let pc = ''; try { pc = fs.readFileSync(path.join(config.actualizadorDir, 'prueba_copia.txt'), 'utf8'); } catch (e) {}
+    if (/^estado=error$/m.test(pc)) h.push({ clave: 's.copia_prueba', regla: 's.copia_prueba', titulo: 'La copia de seguridad no se puede restaurar', detalle: 'La prueba mensual ha intentado restaurar la última copia en una base aparte y ha fallado. Hasta que se arregle, no hay garantía de poder recuperar los datos. Avisa para revisarlo cuanto antes (detalle en Ajustes → Versión).' });
+  }
   const u = await one(`SELECT count(*)::int n FROM avisos WHERE tenant_id=$1 AND estado='pendiente' AND prioridad='urgente' AND categoria<>'vigilante' AND created_at < now() - interval '2 hours'`, [tenant.id]);
   if (u.n) h.push({ clave: 's.urgentes', regla: 's.urgentes', titulo: `${u.n} aviso${u.n > 1 ? 's' : ''} urgente${u.n > 1 ? 's' : ''} sin atender`, detalle: `Hay ${u.n} aviso${u.n > 1 ? 's' : ''} urgente${u.n > 1 ? 's' : ''} pendiente${u.n > 1 ? 's' : ''} desde hace más de 2 horas.` });
   const a = await one(`SELECT count(*)::int n FROM avisos WHERE tenant_id=$1 AND estado='pendiente' AND categoria<>'vigilante' AND created_at < now() - interval '3 days'`, [tenant.id]);
@@ -101,7 +117,8 @@ async function reglasSistema(tenant) {
 
 // Guarda desde cuándo está cada OT en su situación y devuelve las OT abiertas con esa fecha
 async function seguirOT(tenant) {
-  const d = await one("SELECT filas FROM datasets WHERE tenant_id=$1 AND clave='ots_abiertas'", [tenant.id]);
+  // OT abiertas de la app (con GemiCar apagado) o de GemiCar + app (01/12/2026: antes solo la copia de GemiCar)
+  const d = await (await import('../taller/routes.js')).dataset(tenant.id, 'ots_abiertas');
   const ots = ((d && d.filas) || []).filter(o => o.Estado === '0' && o.idOT);
   const prev = new Map((await all('SELECT ot_id, situacion, desde FROM vigilante_ot WHERE tenant_id=$1', [tenant.id])).map(r => [r.ot_id, r]));
   const out = [];
@@ -122,17 +139,26 @@ async function seguirOT(tenant) {
 async function reglasOT(tenant, cfg, ots) {
   const u = cfg.umbrales, h = [], hoy = ahoraLocal().dia;
   const REGLAS = [
-    { regla: 'ot.recambio', sits: ['13'], dias: u.recambioDias, t: 'Esperando recambio', d: x => `Lleva ${x} días en 07 ESPERA RECAMBIO. ¿Ha llegado la pieza o hay que reclamarla?` },
-    { regla: 'ot.parado', sits: ['12', '26'], dias: u.paradoDias, t: 'Coche parado', d: (x, o, t) => `Lleva ${x} días en ${nomSit(t, o.idSituacion)}. Llamar al cliente o cerrar el caso.` },
-    { regla: 'ot.presupuesto', sits: ['6', '22'], dias: u.presupuestoDias, t: 'Presupuesto sin hacer', d: (x, o, t) => `Lleva ${x} días en ${nomSit(t, o.idSituacion)}.` },
-    { regla: 'ot.avisar', sits: ['15'], dias: u.avisarDias, t: 'Acabado sin avisar', d: x => `Lleva ${x} días en 09 ACABADO / AVISAR. ¿Se ha avisado al cliente?` },
-    { regla: 'ot.entregar', sits: ['16'], dias: u.entregarDias, t: 'Acabado sin recoger', d: x => `Lleva ${x} días acabado y sin recoger.` },
-    { regla: 'ot.sinmecanico', sits: ['7'], dias: 1, t: 'En reparación sin mecánico', d: x => `Lleva ${x} días en 05 EN REPARACIÓN sin pasar a ningún mecánico (051/052/053).` }
+    { regla: 'ot.recambio', sits: ['13'], dias: u.recambioDias, t: 'Esperando recambio', d: x => `Lleva ${x} días laborables en 07 ESPERA RECAMBIO. ¿Ha llegado la pieza o hay que reclamarla?` },
+    { regla: 'ot.parado', sits: ['12', '26'], dias: u.paradoDias, t: 'Coche parado', d: (x, o, t) => `Lleva ${x} días laborables en ${nomSit(t, o.idSituacion)}. Llamar al cliente o cerrar el caso.` },
+    { regla: 'ot.presupuesto', sits: ['6', '22'], dias: u.presupuestoDias, t: 'Presupuesto sin hacer', d: (x, o, t) => `Lleva ${x} días laborables en ${nomSit(t, o.idSituacion)}.` },
+    { regla: 'ot.avisar', sits: ['15'], dias: u.avisarDias, t: 'Acabado sin avisar', d: x => `Lleva ${x} días laborables en 09 ACABADO / AVISAR. ¿Se ha avisado al cliente?` },
+    { regla: 'ot.entregar', sits: ['16'], dias: u.entregarDias, t: 'Acabado sin recoger', d: x => `Lleva ${x} días laborables acabado y sin recoger.` },
+    { regla: 'ot.sinmecanico', sits: ['7'], dias: 1, t: 'En reparación sin mecánico', d: x => `Lleva ${x} días laborables en 05 EN REPARACIÓN sin pasar a ningún mecánico (051/052/053).` }
   ];
+  const fest = await festivosDe(tenant);
+  // 03/12/2026: con las situaciones nuevas, «sin mecánico» es sin mecánico asignado en la OT, y el aviso trae un botón por mecánico
+  const nuevas = !!((tenant.config || {}).taller || {}).situacionesNuevas;
+  const mecs = nuevas ? await (await import('../taller/situaciones-nuevas.js')).mecanicosTaller(tenant.id).catch(() => []) : [];
   for (const o of ots) {
-    const x = n1(dias(Date.now() - o._desde.getTime()));
-    for (const r of REGLAS) if (r.sits.includes(String(o.idSituacion)) && x >= r.dias)
-      h.push({ clave: r.regla + ':' + o.idOT, regla: r.regla, titulo: r.t + ' · ' + (o.Matricula || 'OT ' + o.NumOT), detalle: coche(o) + '\n' + r.d(x, o, tenant), matricula: o.Matricula || '' });
+    // Solo cuentan los días laborables: sábados, domingos y festivos no suman como días de espera
+    const x = n1(await diasLaborables(tenant, o._desde, new Date(), fest));
+    for (const r of REGLAS) if (r.sits.includes(String(o.idSituacion)) && x >= r.dias) {
+      if (r.regla === 'ot.sinmecanico' && nuevas && (o.Mecanico || Number(o.idOT) < 900000000)) continue;
+      const hz = { clave: r.regla + ':' + o.idOT, regla: r.regla, titulo: r.t + ' · ' + (o.Matricula || 'OT ' + o.NumOT), detalle: coche(o) + '\n' + (r.regla === 'ot.sinmecanico' && nuevas ? `Lleva ${x} días laborables en 05 EN REPARACIÓN sin mecánico asignado. Elige quién lo lleva:` : r.d(x, o, tenant)), matricula: o.Matricula || '' };
+      if (r.regla === 'ot.sinmecanico' && nuevas && mecs.length) hz.botones = mecs.map(m => ({ t: '🔧 ' + m.nombre, d: 'vig:mec:' + m.id }));
+      h.push(hz);
+    }
     const prev = fechaGemi(o.FechaPrevistaEntrega);
     if (prev && prev < hoy && ['6', '7', '8', '9', '10', '11', '12', '13', '14', '22', '26'].includes(String(o.idSituacion)))
       h.push({ clave: 'ot.retraso:' + o.idOT, regla: 'ot.retraso', titulo: 'Entrega prevista pasada · ' + (o.Matricula || 'OT ' + o.NumOT), detalle: coche(o) + `\nLa entrega estaba prevista el ${prev.split('-').reverse().join('/')} y sigue en ${nomSit(tenant, o.idSituacion)}. Conviene avisar al cliente.`, matricula: o.Matricula || '' });
@@ -148,7 +174,7 @@ async function reglasFichajes(tenant, cfg) {
       ORDER BY u.nombre`, [tenant.id, ahora.dia]);
     if (sin.length) h.push({ clave: 'f.sinfichar:' + ahora.dia, regla: 'f.sinfichar', titulo: 'Sin fichar ningún trabajo hoy', detalle: 'A las 10:00 todavía no han fichado ningún trabajo: ' + sin.map(s => s.nombre).join(', ') + '.' });
   }
-  const trs = await one("SELECT filas FROM datasets WHERE tenant_id=$1 AND clave='ots_trabajos'", [tenant.id]);
+  const trs = await (await import('../taller/routes.js')).dataset(tenant.id, 'ots_trabajos');
   const previsto = new Map(((trs && trs.filas) || []).map(t => [t.idOT + '|' + t.idLinea, { m: Number(t.Minutos) || 0, t: t.Trabajo }]));
   const hechos = await all(`SELECT ot_id, linea_id, max(matricula) mat, max(ot_num) num, sum(EXTRACT(EPOCH FROM (coalesce(fin, now()) - inicio)) / 60)::int AS min
     FROM fichajes WHERE tenant_id=$1 AND NOT anulado AND linea_id<>'' AND inicio > now() - interval '30 days' GROUP BY ot_id, linea_id`, [tenant.id]);
@@ -186,7 +212,7 @@ async function procesar(tenant, encontrados, sectoresRevisados) {
     if (nuevos >= 15) break; // nunca una avalancha de avisos de golpe
     const av = await one(`INSERT INTO avisos(tenant_id,categoria,prioridad,titulo,detalle,matricula,origen,ref,acciones,estado)
       VALUES ($1,'vigilante','normal',$2,$3,$4,'Vigilante IA',$5,$6,'pendiente') RETURNING id`,
-      [tenant.id, '🛡️ ' + x.titulo, x.detalle, String(x.matricula || '').toUpperCase().slice(0, 20), 'vig:' + x.clave, JSON.stringify(BOTONES)]);
+      [tenant.id, '🛡️ ' + x.titulo, x.detalle, String(x.matricula || '').toUpperCase().slice(0, 20), 'vig:' + x.clave, JSON.stringify((x.botones || []).concat(BOTONES))]);
     await q(`INSERT INTO vigilante_hallazgos(tenant_id,clave,regla,sector,titulo,aviso_id) VALUES ($1,$2,$3,$4,$5,$6)
       ON CONFLICT (tenant_id, clave) DO UPDATE SET regla=EXCLUDED.regla, titulo=EXCLUDED.titulo, aviso_id=EXCLUDED.aviso_id, primera=now(), ultima=now(), cerrado_en=NULL, util=NULL`,
       [tenant.id, x.clave, x.regla, SECTOR_DE(x.regla), x.titulo, av.id]);
@@ -207,6 +233,14 @@ export async function accionVigilante(tenant, aviso, d, quien) {
   const clave = String(aviso.ref || '').replace(/^vig:/, '');
   const h = await one('SELECT * FROM vigilante_hallazgos WHERE tenant_id=$1 AND clave=$2', [tenant.id, clave]);
   if (!h) return { ok: true, msg: 'Hecho' };
+  // 03/12/2026: «🔧 Nombre» en «En reparación sin mecánico»: se le asigna la OT y el aviso queda hecho
+  if (d.startsWith('vig:mec:')) {
+    const ot = clave.split(':')[1] || '';
+    const r = await (await import('../taller/situaciones-nuevas.js')).asignarMecanico(tenant, null, ot, Number(d.slice(8)));
+    if (!r.ok) return { ok: false, msg: r.error };
+    await q('UPDATE vigilante_hallazgos SET util=true, cerrado_en=now() WHERE tenant_id=$1 AND clave=$2', [tenant.id, clave]);
+    return { ok: true, msg: 'OT asignada a ' + r.nombre };
+  }
   if (d === 'vig:util') { await q('UPDATE vigilante_hallazgos SET util=true WHERE tenant_id=$1 AND clave=$2', [tenant.id, clave]); return { ok: true, msg: 'Anotado como útil' }; }
   const tipo = d === 'vig:regla' ? 'regla' : 'clave';
   const k = tipo === 'regla' ? h.regla : clave;
@@ -231,15 +265,26 @@ const TITULO_REGLA = {
 async function gastoActual(tenantId) {
   return one(`SELECT coalesce(sum(coste) FILTER (WHERE cuando >= date_trunc('month', now() AT TIME ZONE 'Europe/Madrid') AT TIME ZONE 'Europe/Madrid'),0)::float AS mes,
     count(*) FILTER (WHERE cuando >= date_trunc('day', now() AT TIME ZONE 'Europe/Madrid') AT TIME ZONE 'Europe/Madrid')::int AS hoy
-    FROM vigilante_gasto WHERE tenant_id=$1 AND cuando > now() - interval '32 days'`, [tenantId]);
+    FROM vigilante_gasto WHERE tenant_id=$1 AND cuando > now() - interval '32 days' AND tarea NOT LIKE 'carga%'`, [tenantId]);
+}
+// Gasto del mes de las tareas que tienen tope propio (p. ej. «carga%»: supervisión de la carga del taller)
+export async function gastoMesDe(tenantId, prefijo) {
+  return (await one(`SELECT coalesce(sum(coste),0)::float AS mes FROM vigilante_gasto WHERE tenant_id=$1 AND tarea LIKE $2
+    AND cuando >= date_trunc('month', now() AT TIME ZONE 'Europe/Madrid') AT TIME ZONE 'Europe/Madrid'`, [tenantId, prefijo + '%'])).mes;
 }
 
-export async function llamarIA(tenant, tarea, modeloK, sistema, prompt, maxTokens) {
+// documentos (opcional): [{ tipo: 'pdf'|'imagen', mime, titulo, datos (base64) }] para que la IA los lea
+// tope (opcional): { prefijo, limiteMes } = presupuesto propio de esas tareas, aparte del tope general del Vigilante
+export async function llamarIA(tenant, tarea, modeloK, sistema, prompt, maxTokens, documentos, tope) {
   const cfg = configDe(tenant), m = MODELOS[modeloK] || MODELOS.haiku;
+  if (tope) {
+    if (await gastoMesDe(tenant.id, tope.prefijo) >= tope.limiteMes) return { ok: false, error: `Tope de gasto del mes alcanzado (${tope.limiteMes} $)` };
+  } else {
   const g = await gastoActual(tenant.id);
   if (g.mes >= cfg.limiteMes || g.hoy >= cfg.limiteDia) {
     await avisoLimite(tenant, g.mes >= cfg.limiteMes ? `Se ha llegado al tope de gasto del mes (${cfg.limiteMes} $).` : `Se ha llegado al tope de ${cfg.limiteDia} llamadas a la IA hoy.`);
     return { ok: false, error: 'Tope de gasto alcanzado' };
+  }
   }
   const n8n = (tenant.config || {}).n8n || {};
   if (!n8n.url) return { ok: false, error: 'La integración con n8n no está configurada' };
@@ -247,7 +292,8 @@ export async function llamarIA(tenant, tarea, modeloK, sistema, prompt, maxToken
   try {
     const r = await fetch(n8n.url.replace(/[^/]+$/, 'reyman-app-ia'), {
       method: 'POST', headers: { 'Content-Type': 'application/json', 'x-reyman-app': n8n.clave || '' },
-      body: JSON.stringify({ taller: tenant.slug, tarea, modelo: m.id, sistema, prompt, max_tokens: maxTokens }), signal: AbortSignal.timeout(90000)
+      // Sonnet piensa antes de responder y ese pensamiento gasta tokens de salida: se le deja margen para que llegue a escribir la respuesta
+      body: JSON.stringify({ taller: tenant.slug, tarea, modelo: m.id, sistema, prompt, max_tokens: modeloK === 'sonnet' ? Math.min(12000, maxTokens + 6000) : maxTokens, ...(documentos && documentos.length ? { documentos } : {}) }), signal: AbortSignal.timeout(130000)
     });
     j = await r.json().catch(() => ({}));
     if (!r.ok) j.ok = false;
@@ -255,8 +301,8 @@ export async function llamarIA(tenant, tarea, modeloK, sistema, prompt, maxToken
   const tin = Number((j.usage || {}).input_tokens) || 0, tout = Number((j.usage || {}).output_tokens) || 0;
   const coste = (tin * m.entrada + tout * m.salida) / 1e6;
   await q('INSERT INTO vigilante_gasto(tenant_id,tarea,modelo,tokens_in,tokens_out,coste,ok) VALUES ($1,$2,$3,$4,$5,$6,$7)', [tenant.id, tarea, modeloK, tin, tout, coste, !!(j.ok !== false && j.texto)]);
-  if (j.ok === false || !j.texto) return { ok: false, error: j.error || 'La IA no ha devuelto texto' };
-  return { ok: true, texto: String(j.texto).slice(0, 6000), coste };
+  if (j.ok === false || !j.texto) return { ok: false, error: j.error || 'La IA no ha devuelto texto (se quedó sin espacio para responder; vuelve a intentarlo)' };
+  return { ok: true, texto: String(j.texto).slice(0, 20000), coste };
 }
 
 async function avisoLimite(tenant, motivo) {

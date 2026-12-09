@@ -25,8 +25,8 @@ export function hojaDocumento({ api, toast, esc }, { doc = null, categorias, ots
     const lista = ots.slice();
     if (doc && doc.ot && !lista.some(o => o.id === doc.ot.id)) lista.unshift({ id: doc.ot.id, num: doc.ot.num, mat: doc.ot.mat, veh: '(cerrada)' });
     capa.innerHTML = '<div><h3>' + (doc ? '✏️ Cambiar documento' : '➕ Añadir documento') + '</h3><div class="pa-form" style="border:0;padding:0">' +
-      (doc ? '' : '<label>Archivo</label><div class="madds bi-madds"><label class="bt pri madd"><input type="file" id="biArch" accept="application/pdf,image/*,.doc,.docx,.xls,.xlsx,.txt,video/mp4" hidden>📎 Elegir archivo</label>' +
-        '<label class="bt sec madd"><input type="file" id="biFoto" accept="image/*" capture="environment" hidden>📷 Foto de un papel</label></div><small id="biElegido" style="color:var(--mut)">PDF, foto, Word, Excel, texto o vídeo MP4 · máximo 25 MB</small>') +
+      (doc ? '' : '<label>Archivo</label><div class="madds bi-madds"><label class="bt pri madd"><input type="file" id="biArch" accept="application/pdf,image/*,.doc,.docx,.xls,.xlsx,.txt,video/mp4" class="fsel">📎 Elegir archivo</label>' +
+        '<label class="bt sec madd"><input type="file" id="biFoto" accept="image/*" capture="environment" class="fsel">📷 Foto de un papel</label></div><small id="biElegido" style="color:var(--mut)">PDF, foto, Word, Excel, texto o vídeo MP4 · máximo 25 MB</small>') +
       '<label>Título</label><input type="text" id="biTit" maxlength="150" value="' + esc(doc ? doc.titulo : '') + '" placeholder="Ej.: Esquema cierre centralizado Golf VII">' +
       '<label>Tipo</label><select id="biCat">' + Object.entries(categorias).map(([k, c]) => '<option value="' + k + '"' + ((doc ? doc.categoria : (otFija ? 'esquemas' : 'manuales')) === k ? ' selected' : '') + '>' + c.i + ' ' + esc(c.t) + '</option>').join('') + '</select>' +
       '<label>Asociar a una OT (opcional)</label>' +

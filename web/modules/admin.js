@@ -1,4 +1,6 @@
-// Módulo Ajustes: usuarios (alta, rol, situaciones, PIN), permisos de cada rol e historial de cambios
+// Módulo Ajustes: 🏠 Inicio con todos los ajustes del taller (web/ajustes-inicio.js), usuarios (alta, rol, situaciones, PIN), permisos de cada rol e historial de cambios
+import { vistaAjustes } from '../ajustes-inicio.js';
+const esAj = v => v === 'inicio' || v === 'imagenes' || v === 'pushapns' || v === 'automaticos' || v === 'integraciones' || String(v).startsWith('form:');
 const necesita2 = u => { const p = u.rol_permisos || []; return p.includes('*') || p.includes('admin.usuarios') || p.includes('admin.*') || p.includes('personal.gestionar') || p.includes('personal.*'); };
 const ACCIONES = {
   entrar: d => 'Ha entrado en la app' + (d.tablet ? ' (📱 ' + d.tablet + ')' : ''),
@@ -18,6 +20,8 @@ const ACCIONES = {
   mfa_reiniciado: d => 'Ha reiniciado la verificación en dos pasos de ' + (d.nombre || d.usuario || ''),
   mfa_recuperacion: () => 'Ha generado códigos de recuperación nuevos',
   mfa_olvidar_dispositivos: () => 'Ha quitado sus dispositivos de confianza',
+  widget_codigo: d => '📱 Ha creado un código de widget (' + (d.nombre || '') + ')',
+  widget_anular: d => '📱 Ha anulado el código de widget ' + (d.nombre || ''),
   limpiar_prueba: d => '🧪 Ha limpiado las pruebas de ' + (d.nombre || '') + ' (' + (d.fichajes || 0) + ' fichajes, ' + (d.notas || 0) + ' notas, ' + (d.fotos || 0) + ' fotos)',
   editar_rol: d => 'Ha cambiado los permisos del rol ' + (d.rol || ''),
   aviso_hecho: d => 'Aviso hecho: ' + (d.titulo || ''),
@@ -29,12 +33,16 @@ const ACCIONES = {
   fichaje_manual: d => 'Tramo añadido a ' + (d.quien || '') + ' · ' + (d.mat || '') + ' · ' + h2(d.inicio) + '–' + h2(d.fin) + ' · ' + (d.nota || ''),
   fichaje_corregido: d => 'Tramo de ' + (d.quien || '') + ' · ' + (d.mat || '') + ': ' + h2((d.antes || {}).inicio) + '–' + h2((d.antes || {}).fin) + ' → ' + h2((d.despues || {}).inicio) + '–' + h2((d.despues || {}).fin) + ' · ' + (d.nota || ''),
   app_actualizar: d => 'Ha pedido actualizar la app (desde ' + (d.de || '') + ')',
+  app_restaurar: d => '⏪ Ha pedido volver a la copia ' + (d.copia || '') + ' (versión ' + (d.version || '') + ')',
   app_forzar_recarga: () => 'Ha forzado la recarga de la app en todos los dispositivos',
   acuerdo_firmado: d => 'Ha firmado el acuerdo de uso (' + (d.dispositivo === 'propio' ? 'móvil personal' : 'dispositivo de la empresa') + ')',
   acuerdo_reenviado: d => 'Ha reenviado el acuerdo de uso de ' + (d.quien || ''),
   vigilante_config: d => '🛡️ Vigilante IA ' + (d.activo ? 'configurado' : 'apagado'),
   vigilante_reactivar: d => '🛡️ Vigilante: vuelve a avisar de ' + (d.clave || ''),
   vigilante_probar: d => '🛡️ Vigilante: tarea de IA lanzada a mano (' + (d.tarea || '') + ')',
+  cita_cambio: d => '📅 Cita ' + (d.mat || d.ot || '') + (d.propuesta ? ': hueco propuesto ' + d.propuesta : '') + (d.motivo ? ' · ' + d.motivo : ''),
+  cita_estado: d => '📅 Cita ' + (d.mat || d.ot || '') + ': ' + ({ no_vino: 'no vino', anulada: 'anulada', activa: 'vuelve a activa' }[d.estado] || d.estado) + (d.motivo ? ' (' + d.motivo + ')' : ''),
+  ajustes_cambio: d => '⚙️ Ajustes: ' + (d.seccion || '') + (d.campos && d.campos.length ? ' (' + d.campos.join(', ') + ')' : ''),
   indicadores_config: () => '📊 Ha cambiado los ajustes de los indicadores',
   indicadores_mes: d => '📊 Datos del mes ' + (d.mes || '') + ' (coste de personal / presencia)',
   indicadores_ausencia: d => '📊 Ausencia de ' + (d.quien || '') + ' ' + (d.desde || '') + '→' + (d.hasta || '') + ' (' + (d.tipo || '') + ')',
@@ -51,15 +59,22 @@ const ICONO = { mfa_activado: '🔐', mfa_ok: '🔐', mfa_fallido: '⚠️', mfa
 export default {
   async mount(el, ctx) {
     const { api, toast, esc } = ctx;
-    const verUsuarios = ctx.puede('admin.usuarios'), verHist = ctx.puede('admin.historial'), verVersion = ctx.puede('admin.actualizar'), verVig = ctx.puede('admin.vigilante');
-    const st = { acuerdos: {}, d: null, vista: verUsuarios ? 'usuarios' : verHist ? 'historial' : verVersion ? 'version' : 'vigilante', vig: null, ver: null, vtimer: null, editando: null, rolSel: null, hist: null, quien: '', entradas: false };
+    const verUsuarios = ctx.puede('admin.usuarios'), verHist = ctx.puede('admin.historial'), verVersion = ctx.puede('admin.actualizar'), verVig = ctx.puede('admin.vigilante'), verNP = ctx.puede('tiempos.corregir');
+    const st = { acuerdos: {}, d: null, vista: 'inicio', np: null, vig: null, ver: null, vtimer: null, editando: null, rolSel: null, hist: null, quien: '', entradas: false };
     const SIT = (ctx.taller.taller || {}).situaciones || {};
 
     async function cargar() {
+      if (esAj(st.vista)) {
+        el.innerHTML = cabecera() + '<div id="ajCont"><div class="vacio">Cargando…</div></div>';
+        return vistaAjustes(el.querySelector('#ajCont'), ctx, st.vista, v => { st.vista = v; cargar(); });
+      }
       if (st.vista === 'historial') return cargarHistorial();
       if (st.vista === 'version') return cargarVersion();
+      if (st.vista === 'vistas') { el.innerHTML = cabecera() + '<div id="vsCont"></div>'; const { vistaVistas } = await import('../ajustes-vistas.js'); return vistaVistas(el.querySelector('#vsCont'), ctx); }
+      if (st.vista === 'gemicar') { el.innerHTML = cabecera() + '<div id="gcCont"></div>'; const { vistaGemicar } = await import('../apagado-gemicar.js'); return vistaGemicar(el.querySelector('#gcCont'), ctx); }
       if (st.vista === 'vigilante') return cargarVig();
       if (st.vista === 'tablets') return cargarTablets();
+      if (st.vista === 'np') { const r = await api('GET', '/api/tiempos/np'); if (!r.ok) { el.innerHTML = '<div class="vacio"><b>⚠️</b>' + esc(r.error) + '</div>'; return; } st.np = r.np; return pintar(); }
       const r = await api('GET', '/api/admin/usuarios');
       if (!r.ok) { el.innerHTML = '<div class="vacio"><b>⚠️</b>' + esc(r.error) + '</div>'; return; }
       const ac = await api('GET', '/api/admin/acuerdos').catch(() => null);
@@ -79,6 +94,8 @@ export default {
         '<div class="flbl">Situaciones de GemiCar que son "suyas" (para Mis coches). Marca todas las que quieras:<div class="u-sits">' +
         Object.entries(SIT).map(([k, v]) => '<label class="' + (sits.includes(k) ? 'on' : '') + '"><input type="checkbox" name="sit" value="' + esc(k) + '"' + (sits.includes(k) ? ' checked' : '') + '> ' + esc(v[0]) + '</label>').join('') + '</div></div>' +
         '<label style="display:flex;gap:8px;align-items:center;color:var(--ink)"><input type="checkbox" name="solo_horario" style="width:auto"' + ((u.config || {}).solo_horario ? ' checked' : '') + '> Notificaciones solo en horario laboral (desconexión digital)</label>' +
+        '<label style="display:flex;gap:8px;align-items:center;color:var(--ink)"><input type="checkbox" name="mecanico" style="width:auto"' + ((u.config || {}).mecanico ? ' checked' : '') + '> 👨‍🔧 Es mecánico: se le pueden asignar OT (le salen en «Mis coches»)</label>' +
+        '<label style="display:flex;gap:8px;align-items:center;color:var(--ink)"><input type="checkbox" name="fichajeAdmin" style="width:auto"' + ((u.config || {}).fichajeAdmin ? ' checked' : '') + '> 🗂️ Al fichar la entrada, queda fichado solo en «Administración / oficina»</label>' +
         '<label style="display:flex;gap:8px;align-items:center;color:var(--ink)"><input type="checkbox" name="prueba" style="width:auto"' + ((u.config || {}).prueba ? ' checked' : '') + '> 🧪 Usuario de prueba: no firma el acuerdo, no avisa a nadie, no recibe ni envía notificaciones ni correos y no cuenta en los indicadores</label>' +
         (!nuevo ? '<label style="display:flex;gap:8px;align-items:center;color:var(--ink)"><input type="checkbox" name="activo" style="width:auto"' + (u.activo ? ' checked' : '') + '> Usuario activo</label>' : '') +
         (!nuevo && st.acuerdos[u.id] ? '<div class="fnota">📝 Acuerdo de uso firmado el ' + new Date(st.acuerdos[u.id].cuando).toLocaleString('es-ES', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }) + ' · ' + (st.acuerdos[u.id].dispositivo === 'propio' ? 'móvil personal' : 'dispositivo de la empresa') + (st.acuerdos[u.id].enviado_a ? ' · enviado a ' + esc(st.acuerdos[u.id].enviado_a) : ' · sin enviar por correo') + (st.acuerdos[u.id].vigente ? '' : ' · <b>versión antigua: lo firmará de nuevo al entrar</b>') +
@@ -96,7 +113,7 @@ export default {
 
     function cabecera() {
       const b = (v, t) => '<button data-vista="' + v + '" class="' + (st.vista === v ? 'on' : '') + '">' + t + '</button>';
-      return '<div class="seg">' + (verUsuarios ? b('usuarios', 'Usuarios') + b('roles', 'Permisos') + b('tablets', '📱 Tablets') : '') + (verHist ? b('historial', 'Historial') : '') + (verVersion ? b('version', 'Versión') : '') + (verVig ? b('vigilante', '🛡️ Vigilante') : '') + '</div>';
+      return '<div class="seg">' + '<button data-vista="inicio" class="' + (esAj(st.vista) ? 'on' : '') + '">🏠 Inicio</button>' + (verUsuarios ? b('usuarios', 'Usuarios') + b('roles', 'Permisos') + b('tablets', '📱 Tablets') : '') + (verHist ? b('historial', 'Historial') : '') + b('vistas', '🧩 Vistas') + (verVersion ? b('version', 'Versión') + b('gemicar', '🔌 GemiCar') : '') + (verVig ? b('vigilante', '🛡️ Vigilante') : '') + (verNP ? b('np', '⏳ Sin OT') : '') + '</div>';
     }
 
     // ----- Tablets del taller (modo tablet) -----
@@ -152,23 +169,40 @@ export default {
     function pintarVersion() {
       const v = st.ver, i = v.instalada, d = v.disponible;
       const enCurso = v.pedido || (v.ultima && v.ultima.estado === 'actualizando');
+      const restaurando = v.pedidoRestaurar || (v.ultima && v.ultima.estado === 'actualizando' && v.ultima.accion === 'restaurar');
       let h = '<div class="lista"><div class="vbloque"><small>VERSIÓN INSTALADA EN EL SERVIDOR</small><b>' + esc(i.commit) + '</b><span>' + esc(i.mensaje || '') + '</span><small>Publicada ' + fh(i.fecha) + (i.instalada ? ' · instalada ' + fh(i.instalada) : '') + ' · en marcha desde ' + fh(i.arranque) + '</small></div></div>';
       if (!v.actualizador.activo) {
-        h += '<div class="fnota err">El actualizador del servidor no está activo. Entra una vez en el servidor y ejecuta <b>/opt/reyman-prueba/deploy/actualizar.sh</b>: a partir de ahí ya se podrá actualizar desde aquí.</div>';
+        h += '<div class="fnota err">El actualizador del servidor no está activo. Entra una vez en el servidor y ejecuta <b>/opt/reyman-app/deploy/actualizar.sh</b>: a partir de ahí ya se podrá actualizar desde aquí.</div>';
       } else if (v.errorComprobar) {
         h += '<div class="fnota err">No se ha podido consultar GitHub: ' + esc(v.errorComprobar) + '</div>';
       } else if (d) {
         h += '<div class="lista"><div class="vbloque"><small>ÚLTIMA DISPONIBLE EN GITHUB · comprobado ' + fh(d.comprobado) + '</small><b>' + esc(d.commit) + (v.alDia ? ' <span class="etq ok">Al día</span>' : ' <span class="etq err">Hay versión nueva</span>') + '</b><span>' + esc(d.mensaje || '') + '</span><small>Publicada ' + fh(d.fecha) + '</small>' +
+          // pruebas automáticas de GitHub (tardan unos 15 min): pasada media hora sin el visto bueno, se da por fallada
+          (d.pruebas === 'ok' ? '<small>✅ Ha pasado todas las pruebas automáticas</small>'
+            : d.pruebas === 'pendiente' ? (Date.now() - new Date(d.fecha).getTime() < 30 * 60000
+              ? '<small>⏳ Pasando las pruebas automáticas (unos 15 minutos). Mejor espera a que terminen antes de actualizar.</small>'
+              : '<div class="fnota err" style="margin-top:8px">Esta versión NO ha pasado las pruebas automáticas. No actualices sin preguntar antes qué ha fallado.</div>') : '') +
           (!v.alDia && d.cambios && d.cambios.length ? '<div style="margin-top:8px"><small>CAMBIOS PENDIENTES (' + d.cambios.length + ')</small>' + d.cambios.map(c => '<div style="font-size:13px;padding:4px 0;border-bottom:1px dashed var(--line)"><b style="font-size:13px">' + esc(c.commit) + '</b> · ' + esc(c.mensaje) + '</div>').join('') + '</div>' : '') + '</div></div>';
       }
+      if (v.pruebaCopia) h += v.pruebaCopia.estado === 'ok'
+        ? '<div class="lista"><div class="vbloque"><small>PRUEBA DE LA COPIA DE SEGURIDAD · cada mes</small><span>✅ La última copia se ha restaurado bien en una base aparte (' + fh(v.pruebaCopia.cuando) + ').</span></div></div>'
+        : '<div class="fnota err">La prueba mensual de la copia de seguridad ha FALLADO (' + fh(v.pruebaCopia.cuando) + '): la copia no se ha podido restaurar. Avisa para revisarlo cuanto antes.' + (v.pruebaCopia.detalle ? '<br><small>' + esc(v.pruebaCopia.detalle) + '</small>' : '') + '</div>';
       h += '<div style="display:flex;gap:8px;flex-wrap:wrap;margin:10px 0">' +
-        (enCurso ? '<button class="bt pri" disabled>⏳ Actualizando el servidor…</button>' : '<button class="bt pri" data-actualizar="1"' + (v.actualizador.activo ? '' : ' disabled') + '>⬆ Actualizar el servidor' + (v.alDia ? ' (reinstalar)' : '') + '</button>') +
+        (enCurso ? '<button class="bt pri" disabled>⏳ ' + (restaurando ? 'Restaurando la copia…' : 'Actualizando el servidor…') + '</button>' : '<button class="bt pri" data-actualizar="1"' + (v.actualizador.activo ? '' : ' disabled') + '>⬆ Actualizar el servidor' + (v.alDia ? ' (reinstalar)' : '') + '</button>') +
+        (v.puedeRestaurar && !enCurso ? '<button class="bt sec" data-vercopias="1"' + (v.actualizador.activo ? '' : ' disabled') + '>⏪ Volver a una copia anterior</button>' : '') +
         '<button class="bt sec" data-comprobar="1"' + (v.actualizador.activo ? '' : ' disabled') + '>🔍 Comprobar ahora</button></div>';
+      if (st.verCopias && v.puedeRestaurar && !enCurso) {
+        const mb = n => (n / 1048576).toLocaleString('es-ES', { maximumFractionDigits: 1 }) + ' MB';
+        h += '<div class="asis-cab"><h3>Volver a una copia anterior</h3></div><div class="fnota err">Se vuelve a la base de datos <b>y</b> a la versión de la app de ese momento. Se pierde todo lo que se haya hecho en la app después de la copia (fichajes, notas, avisos, fotos subidas…) en todos los talleres. Antes se guarda una copia de cómo está todo ahora, así que se puede deshacer. La app estará parada 2 o 3 minutos.</div>' +
+          '<div class="lista">' + (v.copias.length ? v.copias.map(c =>
+            '<div class="fila"><span>' + (c.tipo === 'restaurar' ? '↩️' : '💾') + '</span><div class="n"><b>' + fh(c.fecha) + ' · versión ' + esc(c.version) + '</b><small>' + (c.tipo === 'restaurar' ? 'Cómo estaba justo antes de restaurar' : 'Justo antes de actualizar') + ' · ' + esc(c.mensaje || '') + ' · ' + mb(c.bytes) + '</small></div><button class="bt sec" data-restaurar="' + esc(c.nombre) + '">Restaurar</button></div>').join('')
+            : '<div class="vacio" style="padding:16px">Todavía no hay copias. Se hace una cada vez que se actualiza el servidor.</div>') + '</div>';
+      }
       h += '<div class="asis-cab"><h3>Móviles y ordenadores del equipo</h3></div><div class="lista"><div class="vbloque"><span>Cada dispositivo mira cada minuto si el servidor tiene una versión nueva y muestra el aviso «Hay una versión nueva · Actualizar». Si quieres que todos se recarguen ya, sin esperar a que lo pulsen:</span>' +
         '<div><button class="bt pri" data-forzar="1" style="margin-top:6px">🔄 Forzar recarga en todos</button></div>' + (v.forzar ? '<small>Última recarga forzada: ' + fh(v.forzar) + '</small>' : '') + '</div></div>';
       if (v.ultima) {
         const u = v.ultima;
-        h += '<div class="asis-cab"><h3>Última actualización</h3></div><div class="lista"><div class="vbloque"><b>' + (u.estado === 'ok' ? '✅ Correcta' : u.estado === 'error' ? '⛔ Con error' : '⏳ En curso') + '</b><small>' + esc(u.quien || '') + ' · ' + fh(u.inicio) + (u.fin ? ' → ' + fh(u.fin) : '') + (u.de ? ' · ' + esc(u.de) + (u.a ? ' → ' + esc(u.a) : '') : '') + '</small>' +
+        h += '<div class="asis-cab"><h3>' + (u.accion === 'restaurar' ? 'Última restauración' + (u.copia ? ' · ' + esc(u.copia) : '') : 'Última actualización') + '</h3></div><div class="lista"><div class="vbloque"><b>' + (u.estado === 'ok' ? '✅ Correcta' : u.estado === 'error' ? '⛔ Con error' : '⏳ En curso') + '</b><small>' + esc(u.quien || '') + ' · ' + fh(u.inicio) + (u.fin ? ' → ' + fh(u.fin) : '') + (u.de ? ' · ' + esc(u.de) + (u.a ? ' → ' + esc(u.a) : '') : '') + '</small>' +
           (u.log ? '<div class="vlog">' + esc(u.log) + '</div>' : '') + '</div></div>';
       }
       return h;
@@ -202,7 +236,7 @@ export default {
         '<small>Al llegar a un tope, la IA se para y te llega un aviso; las reglas siguen vigilando.</small></div></div>';
       const U = c.umbrales;
       h += '<details class="sec"><summary>Umbrales de las reglas</summary><div class="lista"><div class="vig-lim" style="padding:12px">' +
-        [['recambioDias', 'Días esperando recambio'], ['paradoDias', 'Días parado'], ['presupuestoDias', 'Días sin hacer presupuesto'], ['avisarDias', 'Días acabado sin avisar'], ['entregarDias', 'Días acabado sin recoger'], ['exceso', 'Exceso sobre tiempo previsto (1,5 = +50 %)']]
+        [['recambioDias', 'Días laborables esperando recambio'], ['paradoDias', 'Días laborables parado'], ['presupuestoDias', 'Días laborables sin hacer presupuesto'], ['avisarDias', 'Días laborables acabado sin avisar'], ['entregarDias', 'Días laborables acabado sin recoger'], ['exceso', 'Exceso sobre tiempo previsto (1,5 = +50 %)']]
           .map(([k, t]) => '<label>' + t + '<input type="number" step="0.5" data-vigumb="' + k + '" value="' + U[k] + '"></label>').join('') + '</div></div></details>';
       h += '<div class="asis-cab"><h3>Lo que has pedido no avisar</h3></div><div class="lista">' + (v.silencios.length ? v.silencios.map(x =>
         '<div class="fila"><span>' + (x.tipo === 'regla' ? '⛔' : '🔕') + '</span><div class="n"><b>' + esc(x.titulo || x.clave) + '</b><small>' + (x.tipo === 'regla' ? 'Todo este tipo de avisos' : 'Solo este caso') + ' · ' + esc(x.quien || '') + ' · ' + fh(x.created_at) + '</small></div><button class="bt sec" data-vigreact="' + esc(x.clave) + '">Volver a avisar</button></div>').join('')
@@ -218,12 +252,20 @@ export default {
     }
 
     function pintar() {
+      if (esAj(st.vista) || st.vista === 'gemicar' || st.vista === 'vistas') return;
       const d = st.d;
       let h = cabecera();
       if (st.vista === 'version') { el.innerHTML = h + pintarVersion(); return; }
       if (st.vista === 'vigilante') { el.innerHTML = h + pintarVig(); return; }
       if (st.vista === 'historial') { el.innerHTML = h + pintarHistorial(); return; }
       if (st.vista === 'tablets') { el.innerHTML = h + pintarTablets(); return; }
+      if (st.vista === 'np') {
+        h += '<div class="vbloque"><small>Actividades de «⏳ Tiempo sin OT» que ven los mecánicos al fichar. El aviso salta si se pasan de esos minutos (0 = sin aviso). Si quitas una, deja de salir pero se conserva en los informes.</small>' +
+          '<div class="np-cfg"><div class="np-cab"><span>Icono</span><span>Nombre</span><span>Aviso (min)</span><span>Comentario obligatorio</span><span>Activa</span></div>' +
+          (st.np || []).map((x, i) => '<div class="np-fila" data-npi="' + i + '"><input data-k="i" value="' + esc(x.i) + '" maxlength="4"><input data-k="t" value="' + esc(x.t) + '" maxlength="40"><input data-k="min" type="number" min="0" max="480" value="' + (x.min || 0) + '"><input data-k="comentario" type="checkbox"' + (x.comentario ? ' checked' : '') + '><input data-k="activo" type="checkbox"' + (x.activo ? ' checked' : '') + '></div>').join('') +
+          '</div><div style="display:flex;gap:8px;justify-content:flex-end;margin-top:8px"><button class="bt sec" data-npadd="1">+ Añadir actividad</button><button class="bt pri" data-npsave="1">Guardar</button></div></div>';
+        el.innerHTML = h; return;
+      }
       if (st.vista === 'usuarios') {
         if (st.editando) h += formUsuario(st.editando === 'nuevo' ? null : d.usuarios.find(u => u.id === st.editando));
         else {
@@ -231,6 +273,7 @@ export default {
             '<div class="fila u-fila" style="' + (u.activo ? '' : 'opacity:.5') + '"><div class="n"><b>' + esc(u.nombre) + ((u.config || {}).prueba ? ' 🧪' : '') + '</b><small>' + esc(u.usuario) + ' · ' + esc(u.rol) + ((u.config || {}).movil ? ' · 📱 ' + esc(u.config.movil) : '') +
             ((u.config || {}).situaciones && u.config.situaciones.length ? ' · ' + u.config.situaciones.map(s => esc((SIT[s] || [s])[0])).join(', ') : '') + '</small></div>' +
             (u.rol !== 'Administración' && !(u.config || {}).prueba ? (st.acuerdos[u.id] && st.acuerdos[u.id].vigente ? '<span class="etq ok">Acuerdo ✓</span>' : '<span class="etq err">Sin firmar</span>') : '') + '<span class="etq">' + (u.activo ? (u.tiene_pin ? 'Con PIN' : 'Sin PIN') : 'Inactivo') + '</span>' +
+            (u.activo && !u.tiene_pin && u.alta ? '<span class="etq" title="Para crear su PIN fuera de la tablet del taller. Vale hasta el ' + esc(new Date(u.alta.hasta).toLocaleDateString('es-ES')) + '">🔑 Código de alta <b style="letter-spacing:1px">' + esc(u.alta.codigo) + '</b></span><button class="bt sec" data-codigoalta="' + u.id + '" title="Generar otro código">🔄</button>' : '') +
             ((u.config || {}).movil ? '<a class="bt sec" href="' + wa(u.config.movil) + '" target="_blank" rel="noopener" title="WhatsApp">💬</a>' : '') +
             (necesita2(u) ? (u.mfa ? '<span class="etq ok">🔐 2 pasos</span>' : '<span class="etq err">🔐 Sin activar</span>') : '') +
             (u.tiene_pin && u.id !== ctx.yo.id ? '<button class="bt sec" data-reiniciar="' + u.id + '" title="Reiniciar PIN">🔑</button>' : '') +
@@ -256,18 +299,21 @@ export default {
       const f = el.querySelector('#fUsu');
       const val = n => f.querySelector('[name="' + n + '"]');
       const body = { nombre: val('nombre').value.trim(), role_id: Number(val('role_id').value),
-        config: { situaciones: Array.from(f.querySelectorAll('[name="sit"]:checked')).map(o => o.value), solo_horario: val('solo_horario').checked, prueba: val('prueba').checked, email: val('email').value.trim(), movil: val('movil').value.trim() } };
+        config: { situaciones: Array.from(f.querySelectorAll('[name="sit"]:checked')).map(o => o.value), solo_horario: val('solo_horario').checked, prueba: val('prueba').checked, mecanico: val('mecanico').checked, fichajeAdmin: val('fichajeAdmin').checked, email: val('email').value.trim(), movil: val('movil').value.trim() } };
       if (id === 'nuevo') body.usuario = val('usuario').value.trim();
       else body.activo = val('activo').checked;
       const r = id === 'nuevo' ? await api('POST', '/api/admin/usuarios', body) : await api('PATCH', '/api/admin/usuarios/' + id, body);
       if (!r.ok) return toast(r.error || 'No se pudo guardar');
-      toast(id === 'nuevo' ? 'Usuario creado. Elegirá su PIN al entrar.' : 'Guardado');
+      toast(id === 'nuevo' ? 'Usuario creado. Código de alta para su primer PIN: ' + (r.alta ? r.alta.codigo : '—') + ' (sale también en su fila)' : 'Guardado');
       st.editando = null; cargar();
     }
 
     const onClick = async e => {
       let t;
-      if ((t = e.target.closest('[data-vista]'))) { st.vista = t.dataset.vista; st.editando = null; st.tabNueva = null; clearTimeout(st.vtimer); return (st.vista === 'historial' || st.vista === 'version' || st.vista === 'vigilante' || st.vista === 'tablets' || !st.d) ? cargar() : pintar(); }
+      if ((t = e.target.closest('[data-vista]'))) { st.vista = t.dataset.vista; st.editando = null; st.tabNueva = null; clearTimeout(st.vtimer); return (esAj(st.vista) || st.vista === 'historial' || st.vista === 'version' || st.vista === 'vigilante' || st.vista === 'tablets' || st.vista === 'np' || st.vista === 'vistas' || st.vista === 'gemicar' || !st.d) ? cargar() : pintar(); }
+      const leerNP = () => [...el.querySelectorAll('[data-npi]')].map(f => { const g = k => f.querySelector('[data-k="' + k + '"]'); const o = st.np[Number(f.dataset.npi)] || {}; return { k: o.k || '', i: g('i').value, t: g('t').value, min: g('min').value, comentario: g('comentario').checked, activo: g('activo').checked }; });
+      if ((t = e.target.closest('[data-npadd]'))) { st.np = leerNP().concat([{ k: '', i: '⏳', t: '', min: 0, comentario: false, activo: true }]); pintar(); const ins = el.querySelectorAll('[data-k="t"]'); if (ins.length) ins[ins.length - 1].focus(); return; }
+      if ((t = e.target.closest('[data-npsave]'))) { const r = await api('PUT', '/api/tiempos/np', { np: leerNP() }); toast(r.ok ? 'Guardado. Los mecánicos lo verán al recargar.' : r.error); if (r.ok) { st.np = r.np; pintar(); } return; }
       if ((t = e.target.closest('[data-tabnueva]'))) {
         const nombre = prompt('Nombre de la tablet', 'Tablet del taller'); if (!nombre) return;
         const r = await api('POST', '/api/admin/tablets', { nombre }); if (!r.ok) return toast(r.error);
@@ -282,6 +328,14 @@ export default {
       if ((t = e.target.closest('[data-actualizar]'))) {
         if (!confirm('¿Actualizar el servidor a la última versión? La app estará parada 1 o 2 minutos mientras se reinicia.')) return;
         const r = await api('POST', '/api/admin/actualizar'); toast(r.ok ? 'Pedido. El servidor empezará en menos de 1 minuto.' : r.error); return cargarVersion();
+      }
+      if ((t = e.target.closest('[data-vercopias]'))) { st.verCopias = !st.verCopias; return pintar(); }
+      if ((t = e.target.closest('[data-restaurar]'))) {
+        const c = (st.ver.copias || []).find(x => x.nombre === t.dataset.restaurar); if (!c) return;
+        if (!confirm('¿Volver a la copia del ' + fh(c.fecha) + ' (versión ' + c.version + ')?\n\nSe perderá todo lo hecho en la app después de esa copia, en todos los talleres. Antes se guarda una copia de cómo está ahora para poder deshacer.')) return;
+        if ((prompt('Para confirmar escribe RESTAURAR') || '').trim().toUpperCase() !== 'RESTAURAR') return toast('No se ha restaurado nada');
+        const r = await api('POST', '/api/admin/restaurar', { copia: c.nombre }); toast(r.ok ? 'Pedido. El servidor empezará en menos de 1 minuto.' : r.error);
+        st.verCopias = false; return cargarVersion();
       }
       if ((t = e.target.closest('[data-comprobar]'))) { const r = await api('POST', '/api/admin/comprobar'); toast(r.ok ? 'Comprobando en GitHub… (menos de 1 minuto)' : r.error); setTimeout(cargarVersion, 65000); return; }
       if ((t = e.target.closest('[data-forzar]'))) {
@@ -307,9 +361,13 @@ export default {
       if ((t = e.target.closest('[data-guardar]'))) return guardarUsuario(t.dataset.guardar === 'nuevo' ? 'nuevo' : Number(t.dataset.guardar));
       if ((t = e.target.closest('[data-reiniciar]'))) {
         const uu = st.d.usuarios.find(x => String(x.id) === String(t.dataset.reiniciar));
-        if (!confirm('¿Reiniciar el PIN de ' + (uu ? uu.nombre : 'este usuario') + '? La próxima vez que entre elegirá uno nuevo.')) return;
+        if (!confirm('¿Reiniciar el PIN de ' + (uu ? uu.nombre : 'este usuario') + '? Elegirá uno nuevo en la tablet del taller o, en su móvil, con el código de alta que saldrá en su fila.')) return;
         const r = await api('POST', '/api/admin/usuarios/' + t.dataset.reiniciar + '/reiniciar-pin');
-        toast(r.ok ? 'PIN reiniciado' : r.error); st.editando = null; return cargar();
+        toast(r.ok ? 'PIN reiniciado' + (r.alta ? '. Código de alta: ' + r.alta.codigo : '') : r.error); st.editando = null; return cargar();
+      }
+      if ((t = e.target.closest('[data-codigoalta]'))) {
+        const r = await api('POST', '/api/admin/usuarios/' + t.dataset.codigoalta + '/codigo-alta');
+        toast(r.ok ? 'Código de alta nuevo: ' + r.alta.codigo : r.error); return cargar();
       }
       if ((t = e.target.closest('[data-reiniciar2]'))) {
         const uu = st.d.usuarios.find(x => String(x.id) === String(t.dataset.reiniciar2));

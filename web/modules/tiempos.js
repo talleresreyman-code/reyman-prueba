@@ -1,3 +1,4 @@
+import { haySeleccion } from '../lib.js';
 // Módulo Fichajes (administración): día (quién está en marcha, tramos y correcciones), informe por periodo con exportación a Excel y registro de todo lo ocurrido
 const reloj = min => Math.floor(min / 60) + ':' + ('0' + (min % 60)).slice(-2);
 const hm = iso => { const d = new Date(iso); return isNaN(d) ? '' : d.toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' }); };
@@ -149,6 +150,7 @@ export default {
     }
 
     const onClick = async e => {
+      if (haySeleccion(el) && !e.target.closest('button,a,input,select,textarea,label,summary')) return; // seleccionando texto
       let t;
       if ((t = e.target.closest('[data-vista]'))) { st.vista = t.dataset.vista; st.editando = null; st.nuevo = false; return cargar(); }
       if ((t = e.target.closest('[data-rango]'))) { if (t.dataset.rango === 'semana') st.desde = lunes(); else { const d = new Date(); d.setDate(1); st.desde = d.toLocaleDateString('en-CA'); } st.hasta = hoyLocal(); return cargar(); }
@@ -203,7 +205,7 @@ export default {
     };
     el.addEventListener('click', onClick);
 
-    const timer = setInterval(() => { if (!document.hidden && st.vista === 'dia' && !st.editando && !st.nuevo && st.d && st.dia === st.d.hoy) cargar(); }, 60000);
+    const timer = setInterval(() => { if (!document.hidden && !haySeleccion(el) && st.vista === 'dia' && !st.editando && !st.nuevo && st.d && st.dia === st.d.hoy) cargar(); }, 60000);
     el.innerHTML = '<div class="vacio">Cargando…</div>';
     await cargar();
     return { destroy() { clearInterval(timer); el.removeEventListener('click', onClick); } };

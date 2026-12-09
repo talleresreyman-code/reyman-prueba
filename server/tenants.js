@@ -17,5 +17,5 @@ export const limpiarCacheTenants = () => cache.clear();
 // Datos del taller que puede ver el navegador (nunca secretos)
 export function tenantPublico(t) {
   const c = t.config || {};
-  return { slug: t.slug, nombre: t.nombre, marca: c.marca || {}, avisos: { categorias: c.categorias_avisos || null }, taller: { situaciones: (c.taller || {}).situaciones || {}, grupos: (c.taller || {}).grupos || [] } };
+  return { slug: t.slug, nombre: t.nombre, marca: c.marca || {}, avisos: { categorias: c.categorias_avisos || null }, taller: { situaciones: (c.taller || {}).situaciones || {}, grupos: (c.taller || {}).grupos || [], otsReales: !!(c.taller || {}).otsReales } };
 }

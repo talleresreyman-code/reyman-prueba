@@ -7,6 +7,9 @@ import { requiere, auditar } from '../../auth.js';
 import { tiene } from '../../permisos.js';
 import { limpiarCacheTenants } from '../../tenants.js';
 import { dataset } from '../taller/routes.js';
+import { pool } from '../../db.js';
+import { familiasDe, familiaDe } from '../catalogo/routes.js';
+import { asciiUp } from '../materiales/gt.js';
 
 const cfgDe = tenant => Object.assign({ usuarios: [], cobrosFiables: false }, ((tenant && tenant.config) || {}).economia || {});
 const puedeVer = (tenant, u) => {
@@ -27,14 +30,14 @@ const hoyDia = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Europe/
 async function filas(tenantId, clave) { const d = await dataset(tenantId, clave); return { f: (d && d.filas) || [], en: d ? d.recibido_en : null }; }
 
 // Coste de personal del mes, por persona
-async function personalMes(tenantId, mes) {
+export async function personalMes(tenantId, mes) {
   const ps = await all('SELECT * FROM economia_personal WHERE tenant_id=$1 ORDER BY tipo, nombre', [tenantId]);
   return ps.map(p => ({ id: Number(p.id), nombre: p.nombre, tipo: p.tipo, coste: Number(p.coste_mes) || 0, user_id: p.user_id, desde: p.desde, hasta: p.hasta, nota: p.nota,
     cuenta: (!p.desde || p.desde <= mes) && (!p.hasta || p.hasta >= mes) }));
 }
 
 // Horas fichadas en OT por usuario en el mes (para el coste por hora real)
-async function fichadasMes(tenantId, mes) {
+export async function fichadasMes(tenantId, mes) {
   const desde = mes + '-01', hasta = mesMas(mes, 1) + '-01';
   const rs = await all(`SELECT user_id, sum(EXTRACT(EPOCH FROM (coalesce(fin, now()) - inicio)) / 3600)::float AS h FROM fichajes
     WHERE tenant_id=$1 AND NOT anulado AND ot_id <> 'NP' AND inicio >= ($2::date AT TIME ZONE 'Europe/Madrid') AND inicio < ($3::date AT TIME ZONE 'Europe/Madrid') GROUP BY user_id`, [tenantId, desde, hasta]);
@@ -136,6 +139,7 @@ export function registrar(app) {
   const pre = [requiere('economia.ver'), acceso];
 
   app.get('/api/economia', { preHandler: pre }, async req => resumenEconomia(req.tenant, String(req.query.mes || '')));
+  app.get('/api/economia/analisis', { preHandler: pre }, async req => analisisEconomia(req.tenant, String(req.query.mes || ''), String(req.query.periodo || '12m')));
 
   // Ajustes: personal (coste mensual), quién tiene acceso y si cobros/pagos de GemiCar ya son fiables
   app.get('/api/economia/ajustes', { preHandler: pre }, async req => {
@@ -182,4 +186,166 @@ export function registrar(app) {
     await auditar(req.tenant.id, req.user.id, 'economia_config', { cobrosFiables: nueva.cobrosFiables, usuarios: nueva.usuarios });
     return { ok: true };
   });
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Rentabilidad por OT, descuentos de mano de obra y presupuestos perdidos.
+// Datos: ots_rentabilidad.csv (líneas de albarán con precio, descuento y coste) y presupuestos_resultado.csv
+// (líneas de presupuesto y si se hicieron), los dos de economia.ps1 (13 meses). Periodo: un mes o los 12 meses hasta él.
+const POLITICA_DTO_MO = 10; // descuento de mano de obra permitido (%)
+const DIAS_PENDIENTE = 30;  // un presupuesto más reciente aún puede aceptarse
+const CATS_PRESU = [['Frenos', /FRENO|PASTILL|DISCO/], ['Distribución', /DISTRIB/], ['Neumáticos', /NEUMAT|CUBIERTA/], ['Suspensión', /AMORTIG|SUSPENS|BIELETA|ROTULA|SILENT|BRAZO|COPELA/],
+  ['Embrague', /EMBRAG|VOLANTE/], ['Aceite y filtros', /ACEITE|FILTRO/], ['Batería', /BATER/], ['Escobillas', /ESCOBILL/], ['Climatización', /GAS |CLIMA|COMPRESOR|A\/A|R134|R1234/],
+  ['Refrigeración', /REFRIG|BOMBA DE AGUA|TERMOST|RADIADOR|ANTICONG/], ['Mano de obra', /^M\.?O\b|MANO DE OBRA/]];
+const catPresu = d => { const s = String(d || '').toUpperCase(); for (const [k, re] of CATS_PRESU) if (re.test(s)) return k; return 'Otros'; };
+
+export async function analisisEconomia(tenant, mesPedido, periodo) {
+  const t = tenant.id;
+  const [R, PR, F] = await Promise.all(['ots_rentabilidad', 'presupuestos_resultado', 'economia_facturas'].map(k => filas(t, k)));
+  const meses = [...new Set(R.f.map(r => r.Mes).filter(m => MES.test(m || '')))].sort();
+  const mes = MES.test(mesPedido || '') ? mesPedido : (meses.includes(mesMas(hoyMes(), -1)) ? mesMas(hoyMes(), -1) : (meses[meses.length - 1] || hoyMes()));
+  const doce = periodo !== 'mes';
+  const desde = doce ? mesMas(mes, -11) : mes;
+  const enP = m => m >= desde && m <= mes;
+  const nombres = {}; for (const r of F.f) if (r.CodigoCliente && r.Cliente) nombres[r.CodigoCliente] = r.Cliente;
+  const cli = c => nombres[c] || (c ? 'Cliente ' + c : '');
+  const sits = ((tenant.config || {}).taller || {}).situaciones || {};
+  const fC = f => String(f || '').slice(0, 10);
+
+  // ---- Rentabilidad por OT ----
+  const ots = {}, bajoCoste = [];
+  let sinCoste = 0, lineas = 0;
+  const mo = { horas: 0, base: 0, bruto: 0, exceso: 0, regalado: 0, horasRegaladas: 0, tarifas: {} };
+  const dtoLineas = [], porTramo = {}, porCli = {};
+  for (const r of R.f) {
+    if (!enP(r.Mes || '')) continue;
+    lineas++;
+    const k = r.idOT || 'A' + r.IdAlbaran;
+    const o = ots[k] = ots[k] || { ot: r.NumOT || ('Alb. ' + r.NumAlbaran), idOT: r.idOT, fecha: r.Fecha, matricula: r.Matricula, marca: r.Marca, cod: r.CodigoCliente, venta: 0, mo: 0, horas: 0, rec: 0, recConCoste: 0, coste: 0, sinCoste: 0, dtoMO: 0, excesoMO: 0 };
+    if ((r.Fecha || '') > (o.fecha || '')) o.fecha = r.Fecha;
+    const b = n(r.Base), u = n(r.Unidades), pr = n(r.Precio), d = n(r.Descuento);
+    o.venta += b;
+    if (String(r.EsMO) === '1') {
+      o.mo += b; o.horas += u;
+      const bruto = u * pr;
+      mo.horas += u; mo.base += b; mo.bruto += bruto;
+      if (pr > 0) { const tk = r2(pr).toFixed(2); mo.tarifas[tk] = (mo.tarifas[tk] || 0) + u; }
+      if (d > 0) o.dtoMO += bruto - b;
+      if (d >= 100) { mo.regalado += bruto; mo.horasRegaladas += u; }
+      else if (d > POLITICA_DTO_MO && u > 0) {
+        const ex = bruto * (d - POLITICA_DTO_MO) / 100;
+        o.excesoMO += ex; mo.exceso += ex;
+        const tr = d.toLocaleString('es-ES') + ' %'; const x = porTramo[tr] = porTramo[tr] || { tramo: tr, dto: d, lineas: 0, horas: 0, exceso: 0 }; x.lineas++; x.horas += u; x.exceso += ex;
+        const c = porCli[r.CodigoCliente || '?'] = porCli[r.CodigoCliente || '?'] || { cod: r.CodigoCliente, nombre: cli(r.CodigoCliente), lineas: 0, horas: 0, exceso: 0, dtos: {} }; c.lineas++; c.horas += u; c.exceso += ex; c.dtos[d] = (c.dtos[d] || 0) + 1;
+        dtoLineas.push({ fecha: fC(r.Fecha), ot: o.ot, matricula: r.Matricula, marca: r.Marca, cliente: cli(r.CodigoCliente), desc: r.Descripcion, horas: r2(u), precio: r2(pr), dto: d, exceso: r2(ex) });
+      }
+    } else {
+      o.rec += b;
+      if (r.Coste === '' || r.Coste == null) { if (b) { o.sinCoste++; sinCoste++; } }
+      else {
+        const c = n(r.Coste); o.recConCoste += b; o.coste += c;
+        if (c > b + 0.5) bajoCoste.push({ fecha: fC(r.Fecha), ot: o.ot, matricula: r.Matricula, codigo: r.Codigo, desc: r.Descripcion, uds: r2(u), venta: r2(b), coste: r2(c), perdida: r2(c - b) });
+      }
+    }
+  }
+  const lista = Object.values(ots).filter(o => Math.abs(o.venta) > 0.5).map(o => {
+    const margenRec = o.recConCoste - o.coste, contrib = o.mo + margenRec;
+    return { ot: o.ot, idOT: o.idOT, fecha: fC(o.fecha), matricula: o.matricula, marca: o.marca, cliente: cli(o.cod), venta: r2(o.venta), mo: r2(o.mo), horas: r2(o.horas),
+      precioHora: o.horas > 0 ? r2(o.mo / o.horas) : null, rec: r2(o.rec), margenRecPct: o.recConCoste > 0 ? pct(margenRec, o.recConCoste) : null,
+      contribucion: r2(contrib), contribucionPct: pct(contrib, o.venta), dtoMO: r2(o.dtoMO), excesoMO: r2(o.excesoMO), sinCoste: o.sinCoste };
+  });
+  const tot = lista.reduce((s, o) => ({ venta: s.venta + o.venta, mo: s.mo + o.mo, horas: s.horas + o.horas, contrib: s.contrib + o.contribucion, rec: s.rec + o.rec }), { venta: 0, mo: 0, horas: 0, contrib: 0, rec: 0 });
+  const recCC = Object.values(ots).reduce((s, o) => s + o.recConCoste, 0), costeT = Object.values(ots).reduce((s, o) => s + o.coste, 0);
+  const rentabilidad = {
+    ots: lista.length, lineas, venta: r2(tot.venta), mo: r2(tot.mo), horas: r2(tot.horas), precioHora: tot.horas ? r2(tot.mo / tot.horas) : null, rec: r2(tot.rec),
+    margenRecPct: pct(recCC - costeT, recCC), contribucion: r2(tot.contrib), contribucionPct: pct(tot.contrib, tot.venta), ticket: lista.length ? r2(tot.venta / lista.length) : 0,
+    lineasSinCoste: sinCoste,
+    lista: lista.sort((a, b) => b.venta - a.venta).slice(0, 400),
+    peores: lista.filter(o => o.venta >= 60).sort((a, b) => a.contribucionPct - b.contribucionPct).slice(0, 15),
+    bajoCoste: { n: bajoCoste.length, perdida: r2(bajoCoste.reduce((s, x) => s + x.perdida, 0)), lista: bajoCoste.sort((a, b) => b.perdida - a.perdida).slice(0, 40) }
+  };
+
+  // ---- Descuentos de mano de obra ----
+  const tarifa = Object.entries(mo.tarifas).sort((a, b) => b[1] - a[1])[0];
+  const descuentos = {
+    politica: POLITICA_DTO_MO, horas: r2(mo.horas), base: r2(mo.base), bruto: r2(mo.bruto), precioHora: mo.horas ? r2(mo.base / mo.horas) : null, tarifa: tarifa ? Number(tarifa[0]) : null,
+    descontado: r2(mo.bruto - mo.base), exceso: r2(mo.exceso), lineas: dtoLineas.length, regalado: r2(mo.regalado), horasRegaladas: r2(mo.horasRegaladas),
+    tramos: Object.values(porTramo).map(x => Object.assign(x, { horas: r2(x.horas), exceso: r2(x.exceso) })).sort((a, b) => a.dto - b.dto),
+    clientes: Object.values(porCli).map(c => ({ cod: c.cod, nombre: c.nombre, lineas: c.lineas, horas: r2(c.horas), exceso: r2(c.exceso), dto: Number(Object.entries(c.dtos).sort((a, b) => b[1] - a[1])[0][0]) })).sort((a, b) => b.exceso - a.exceso).slice(0, 12),
+    lista: dtoLineas.sort((a, b) => b.exceso - a.exceso).slice(0, 150)
+  };
+
+  // ---- Presupuestos perdidos y aceptaciones parciales ----
+  const hoy = hoyDia(), limite = new Date(Date.parse(hoy) - DIAS_PENDIENTE * 864e5).toISOString().slice(0, 10);
+  const pres = {};
+  for (const r of PR.f) {
+    if (!enP(r.Mes || '')) continue;
+    const p = pres[r.IdPresupuesto] = pres[r.IdPresupuesto] || { id: r.IdPresupuesto, num: r.NumPresupuesto, fecha: fC(r.Fecha), ot: r.NumOT, idOT: r.idOT, sit: r.SituacionOT, estadoOT: r.EstadoOT, cod: r.CodigoCliente,
+      matricula: r.Matricula, marca: r.Marca, modelo: r.Modelo, km: n(r.KM), base: n(r.BasePresupuesto), con: String(r.ConAlbaran) === '1', lineas: [] };
+    p.lineas.push({ desc: r.Descripcion, tipo: r.Tipo, base: n(r.BaseLinea), hecha: String(r.LineaHecha) === '1' });
+  }
+  const tramosP = [['Menos de 300 €', 0, 300], ['300 – 600 €', 300, 600], ['600 – 1.000 €', 600, 1000], ['1.000 – 2.000 €', 1000, 2000], ['Más de 2.000 €', 2000, Infinity]].map(([t, a, b]) => ({ tramo: t, a, b, n: 0, aceptados: 0, perdidos: 0, basePerdida: 0 }));
+  const porMarca = {}, parciales = { lineas: 0, base: 0, cats: {}, lista: [] };
+  const perdidos = []; let nAc = 0, nPe = 0, nPend = 0, baseAc = 0, basePe = 0;
+  for (const p of Object.values(pres)) {
+    if (p.base <= 0) continue;
+    const pendiente = !p.con && (p.fecha > limite || p.estadoOT === '0');
+    if (pendiente) { nPend++; continue; }
+    const tr = tramosP.find(x => p.base >= x.a && p.base < x.b); tr.n++;
+    const mk = (String(p.marca || '').trim().split(/\s+/)[0] || '—').toUpperCase();
+    const m = porMarca[mk] = porMarca[mk] || { marca: mk, n: 0, aceptados: 0, basePerdida: 0 }; m.n++;
+    if (p.con) {
+      nAc++; baseAc += p.base; tr.aceptados++; m.aceptados++;
+      for (const l of p.lineas) if (!l.hecha && l.base > 0) {
+        const c = catPresu(l.desc); parciales.lineas++; parciales.base += l.base;
+        const x = parciales.cats[c] = parciales.cats[c] || { cat: c, lineas: 0, base: 0 }; x.lineas++; x.base += l.base;
+        parciales.lista.push({ fecha: p.fecha, num: p.num, ot: p.ot, matricula: p.matricula, vehiculo: [p.marca, p.modelo].filter(Boolean).join(' '), cliente: cli(p.cod), cat: c, desc: l.desc, base: r2(l.base) });
+      }
+    } else {
+      nPe++; basePe += p.base; tr.perdidos++; tr.basePerdida += p.base; m.basePerdida += p.base;
+      perdidos.push({ fecha: p.fecha, num: p.num, ot: p.ot, matricula: p.matricula, vehiculo: [p.marca, p.modelo].filter(Boolean).join(' '), km: p.km || null, cliente: cli(p.cod), base: r2(p.base),
+        situacion: ((sits[p.sit] || [])[0]) || (p.sit ? 'Situación ' + p.sit : ''), trabajos: p.lineas.filter(l => l.base > 0).sort((a, b) => b.base - a.base).slice(0, 3).map(l => l.desc) });
+    }
+  }
+  const presupuestos = {
+    n: nAc + nPe, aceptados: nAc, perdidos: nPe, pendientes: nPend, aceptacion: pct(nAc, nAc + nPe), baseAceptada: r2(baseAc), basePerdida: r2(basePe), diasPendiente: DIAS_PENDIENTE,
+    tramos: tramosP.map(x => ({ tramo: x.tramo, n: x.n, aceptacion: pct(x.aceptados, x.n), perdidos: x.perdidos, basePerdida: r2(x.basePerdida) })),
+    marcas: Object.values(porMarca).filter(m => m.n >= (doce ? 10 : 3)).map(m => ({ marca: m.marca, n: m.n, aceptacion: pct(m.aceptados, m.n), basePerdida: r2(m.basePerdida) })).sort((a, b) => b.basePerdida - a.basePerdida).slice(0, 10),
+    lista: perdidos.sort((a, b) => b.base - a.base).slice(0, 150),
+    parciales: { lineas: parciales.lineas, base: r2(parciales.base), cats: Object.values(parciales.cats).map(x => Object.assign(x, { base: r2(x.base) })).sort((a, b) => b.base - a.base),
+      lista: parciales.lista.sort((a, b) => b.base - a.base).slice(0, 100) }
+  };
+
+  // ---- Mano de obra por familia (catálogo de trabajos, 22/11/2026) ----
+  // Cada línea de M.O. va a la familia de su código de GemiCar (MO001, MO003…); las del código genérico antiguo (MO00, MC…)
+  // se reparten por la descripción con las palabras de cada familia. Lo que no se reconoce queda «sin familia».
+  const fs = await familiasDe(pool, t).catch(() => []);
+  const codsFam = new Set(fs.flatMap(f => f.codigos_gemicar || []));
+  const pf = {}, porMesF = {}, sinFam = {};
+  let reclas = 0, lineasMO = 0;
+  for (const r of R.f) {
+    if (String(r.EsMO) !== '1') continue;
+    const m = r.Mes || '';
+    if (!(m >= mesMas(mes, -11) && m <= mes)) continue;
+    const cod = asciiUp(r.Codigo).replace(/\s/g, ''), f = familiaDe(fs, cod, r.Descripcion);
+    const b = n(r.Base), u = n(r.Unidades);
+    const pm = porMesF[m] = porMesF[m] || {}; const k = f ? f.id : 0;
+    pm[k] = pm[k] || { base: 0, horas: 0 }; pm[k].base += b; pm[k].horas += u;
+    if (!enP(m)) continue;
+    lineasMO++;
+    if (f && !codsFam.has(cod)) reclas++;
+    const x = pf[k] = pf[k] || { lineas: 0, horas: 0, base: 0, bruto: 0 }; x.lineas++; x.horas += u; x.base += b; x.bruto += u * n(r.Precio);
+    if (!f) { const d = String(r.Descripcion || '').trim().toUpperCase().slice(0, 60); const z = sinFam[d] = sinFam[d] || { desc: d, lineas: 0, base: 0 }; z.lineas++; z.base += b; }
+  }
+  const totMO = Object.values(pf).reduce((a, x) => a + x.base, 0);
+  const famSal = f => f ? { id: f.id, nombre: f.nombre, icono: f.icono, codigoMO: f.codigo_mo } : { id: 0, nombre: 'Sin familia', icono: '❔', codigoMO: '' };
+  const familias = {
+    lineas: lineasMO, reclasificadas: reclas, base: r2(totMO),
+    lista: Object.entries(pf).map(([k, x]) => Object.assign(famSal(fs.find(f => String(f.id) === k)), { lineas: x.lineas, horas: r2(x.horas), base: r2(x.base), precioHora: x.horas ? r2(x.base / x.horas) : null, dtoPct: x.bruto ? pct(x.bruto - x.base, x.bruto) : null, pct: pct(x.base, totMO) }))
+      .sort((a, b) => b.base - a.base),
+    meses: Object.keys(porMesF).sort().map(m => ({ mes: m, fam: Object.fromEntries(Object.entries(porMesF[m]).map(([k, v]) => [k, { base: r2(v.base), horas: r2(v.horas) }])) })),
+    sinFamilia: Object.values(sinFam).sort((a, b) => b.base - a.base).slice(0, 25).map(z => Object.assign(z, { base: r2(z.base) }))
+  };
+
+  return { ok: true, hayDatos: R.f.length > 0, hayPresupuestos: PR.f.length > 0, actualizado: R.en, mes, periodo: doce ? '12m' : 'mes', desde, meses, rentabilidad, descuentos, presupuestos, familias };
 }

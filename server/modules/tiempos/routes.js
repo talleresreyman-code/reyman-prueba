@@ -10,6 +10,7 @@ import { notificar } from '../../push.js';
 import { dataset } from '../taller/routes.js';
 import { horaLocal, diaLocal } from '../../horario.js';
 import { jornadaActiva, estadoActual } from '../jornada/datos.js';
+import { tareaFijaAhora } from '../plan/carga.js';
 
 export const modulo = { id: 'tiempos', titulo: 'Fichajes', icono: 'clock', orden: 25, menu: true, permisos: ['tiempos.ver_todo'] };
 
@@ -48,16 +49,35 @@ export async function anularDeUsuario(tenantId, userId, actorId, motivo) {
 
 // Datos de la OT y de la línea a partir de la última copia de GemiCar
 // Tiempo no productivo: en vez de una OT se elige una actividad (cuenta en la ocupación como no productivo)
+// Actividades de «tiempo sin OT»: se configuran en Ajustes → ⏳ Sin OT (tenants.config.tiempos.np). Estas son las de partida.
+// k = clave (no cambia), t = nombre, i = icono, min = aviso al pasar de esos minutos (0 = sin aviso), comentario = obligatorio
+export const NP_BASE = [
+  { k: 'sacar_coches', t: 'Sacar coches', i: '🚗', min: 30 }, { k: 'meter_coches', t: 'Meter coches', i: '🅿️', min: 15 },
+  { k: 'espera_recambio', t: 'Espera de recambio', i: '📦' }, { k: 'limpieza', t: 'Limpieza / orden', i: '🧹' }, { k: 'repaso', t: 'Repaso o garantía', i: '🔁' },
+  { k: 'ayuda', t: 'Ayuda a compañero', i: '🤝' }, { k: 'prueba', t: 'Prueba de vehículo', i: '🛣️' }, { k: 'formacion', t: 'Formación', i: '🎓' },
+  { k: 'administracion', t: 'Administración / oficina', i: '🗂️' }, { k: 'otros', t: 'Otros', i: '✏️', comentario: true }
+];
+export function npLista(tenant) {
+  const c = (((tenant && tenant.config) || {}).tiempos || {}).np;
+  const l = Array.isArray(c) && c.length ? c.slice() : NP_BASE;
+  // 04/12/2026: «Administración / oficina» existe siempre (la usa el fichaje automático al entrar de Alba y José)
+  if (!l.some(x => x && x.k === 'administracion')) l.splice(Math.max(0, l.length - 1), 0, NP_BASE.find(x => x.k === 'administracion'));
+  return l.map(x => ({ k: String(x.k), t: String(x.t || x.k), i: String(x.i || '⏳'), min: Number(x.min) || 0, comentario: !!x.comentario, activo: x.activo !== false }));
+}
+// Nombres de todas las actividades (también las quitadas, para los informes antiguos)
+export function npEtiquetas(tenant) { return Object.assign(Object.fromEntries(NP_BASE.map(x => [x.k, x.t])), Object.fromEntries(npLista(tenant).map(x => [x.k, x.t]))); }
 export const NO_PRODUCTIVO = {
+  sacar_coches: 'Sacar coches', meter_coches: 'Meter coches',
   espera_recambio: 'Espera de recambio', limpieza: 'Limpieza / orden', repaso: 'Repaso o garantía', ayuda: 'Ayuda a compañero',
-  prueba: 'Prueba de vehículo', formacion: 'Formación', otros: 'Otros'
+  prueba: 'Prueba de vehículo', formacion: 'Formación', administracion: 'Administración / oficina', otros: 'Otros'
 };
 async function datosOT(tenantId, otId, lineaId, comentario = '') {
   if (otId === 'NP') {
-    if (!NO_PRODUCTIVO[lineaId]) return { error: 'Elige la actividad', codigo: 400 };
+    const act = npLista(await one('SELECT config FROM tenants WHERE id=$1', [tenantId])).find(x => x.k === lineaId && x.activo);
+    if (!act) return { error: 'Elige la actividad', codigo: 400 };
     const com = String(comentario || '').trim().slice(0, 140);
-    if (lineaId === 'otros' && !com) return { error: 'Escribe qué estás haciendo', codigo: 400 };
-    return { o: { NumOT: '', Matricula: '' }, objetivo: 0, texto: NO_PRODUCTIVO[lineaId] + (com ? ' · ' + com : '') };
+    if (act.comentario && !com) return { error: 'Escribe qué estás haciendo', codigo: 400 };
+    return { o: { NumOT: '', Matricula: '' }, objetivo: act.min, texto: act.t + (com ? ' · ' + com : '') }; // objetivo: aviso si se pasa del tiempo
   }
   const ots = await dataset(tenantId, 'ots_abiertas');
   const o = ((ots && ots.filas) || []).find(x => String(x.idOT) === String(otId));
@@ -86,6 +106,26 @@ export function registrar(app) {
   // Acceso directo: app.talleresreyman.es/fichajes
   app.get('/fichajes', async (req, reply) => reply.redirect('/#/tiempos'));
 
+  // ---------- Actividades sin OT (Ajustes) ----------
+  app.get('/api/tiempos/np', { preHandler: requiere('tiempos.corregir') }, async req => ({ ok: true, np: npLista(req.tenant), base: NP_BASE.map(x => x.k) }));
+  app.put('/api/tiempos/np', { preHandler: requiere('tiempos.corregir') }, async (req, reply) => {
+    const l = Array.isArray((req.body || {}).np) ? req.body.np.slice(0, 40) : null;
+    if (!l) return reply.code(400).send({ ok: false, error: 'Lista no válida' });
+    const usadas = new Set(), out = [];
+    for (const x of l) {
+      const t = String(x.t || '').trim().slice(0, 40); if (!t) continue;
+      let k = String(x.k || '').trim() || t.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 30) || 'act';
+      while (usadas.has(k) || k === 'NP') k += '_';
+      usadas.add(k);
+      out.push({ k, t, i: String(x.i || '⏳').slice(0, 4), min: Math.max(0, Math.min(480, Math.round(Number(x.min) || 0))), comentario: !!x.comentario, activo: x.activo !== false });
+    }
+    if (!out.some(x => x.activo)) return reply.code(400).send({ ok: false, error: 'Deja al menos una actividad activa' });
+    await q(`UPDATE tenants SET config = jsonb_set(config, '{tiempos}', coalesce(config->'tiempos', '{}'::jsonb) || jsonb_build_object('np', $1::jsonb)) WHERE id=$2`, [JSON.stringify(out), req.tenant.id]);
+    (await import('../../tenants.js')).limpiarCacheTenants();
+    await auditar(req.tenant.id, req.user.id, 'tiempos_np', { actividades: out.map(x => x.t + (x.activo ? '' : ' (quitada)')) });
+    return { ok: true, np: out };
+  });
+
   // ---------- Mecánico ----------
   app.get('/api/tiempos/yo', fichar, async req => {
     const desde = horaLocal(diaLocal(new Date()), 0);
@@ -96,7 +136,8 @@ export function registrar(app) {
     if (activo) activo.previoLinea = await fichadoLinea(req.tenant.id, activo.ot_id, activo.linea_id, activo.id);
     const hoy = lista.filter(f => new Date(f.inicio) >= desde);
     const auto = await one(`SELECT count(*)::int AS n FROM fichajes WHERE tenant_id=$1 AND user_id=$2 AND cierre='auto' AND editado_por IS NULL AND NOT anulado AND inicio > now() - interval '7 days'`, [req.tenant.id, req.user.id]);
-    return { ok: true, activo, hoy, totalHoy: hoy.reduce((a, f) => a + f.min, 0), autoSinRevisar: auto.n };
+    const tareaFija = activo && activo.ot_id === 'NP' && ['sacar_coches', 'meter_coches'].includes(activo.linea_id) ? null : await tareaFijaAhora(req.tenant, req.user).catch(() => null);
+    return { ok: true, activo, hoy, totalHoy: hoy.reduce((a, f) => a + f.min, 0), autoSinRevisar: auto.n, tareaFija, np: npLista(req.tenant).filter(x => x.activo) };
   });
 
   app.post('/api/tiempos/empezar', fichar, async (req, reply) => {
@@ -146,6 +187,25 @@ export function registrar(app) {
     const us = await all(`SELECT u.id, u.nombre, r.permisos, r.clave FROM users u JOIN roles r ON r.id=u.role_id WHERE u.tenant_id=$1 AND u.activo ORDER BY u.nombre`, [tenantId]);
     return { us, nombres: Object.fromEntries(us.map(u => [u.id, u.nombre])) };
   }
+
+  // Cabecera de la app (21/11/2026): el fichaje en marcha de cada uno y, para quien ve los fichajes de todos,
+  // qué mecánico está trabajando y en qué coche. Solo datos de fichaje, sin importes.
+  app.get('/api/cabecera', { preHandler: requiere() }, async req => {
+    const t = req.tenant.id, p = req.user.permisos, out = { ok: true };
+    const corto = f => ({ mat: f.matricula || '', ot_id: f.ot_id, ot_num: f.ot_num || '', inicio: f.inicio, np: f.ot_id === 'NP', linea: f.linea_txt || '' });
+    if (tiene(p, 'tiempos.fichar')) {
+      const f = await one('SELECT * FROM fichajes WHERE tenant_id=$1 AND user_id=$2 AND fin IS NULL AND NOT anulado ORDER BY inicio DESC LIMIT 1', [t, req.user.id]);
+      out.mio = f ? corto(f) : null;
+    }
+    if (tiene(p, 'tiempos.ver_todo')) {
+      const { us } = await usuariosDe(t);
+      const act = await all('SELECT * FROM fichajes WHERE tenant_id=$1 AND fin IS NULL AND NOT anulado ORDER BY inicio', [t]);
+      const gente = us.filter(u => (u.clave === 'mecanico' && tiene(u.permisos, 'tiempos.fichar')) || act.some(a => a.user_id === u.id));
+      out.equipo = gente.map(u => { const f = act.find(a => a.user_id === u.id); return { id: u.id, nombre: u.nombre, activo: f ? corto(f) : null }; })
+        .sort((a, b) => (b.activo ? 1 : 0) - (a.activo ? 1 : 0) || a.nombre.localeCompare(b.nombre, 'es'));
+    }
+    return out;
+  });
 
   // Un día: tramos de todos, quién está en marcha ahora y totales por persona y por coche
   app.get('/api/tiempos', ver, async req => {
@@ -363,4 +423,16 @@ export async function revisarObjetivos(ahora = new Date()) {
     await log(db, { tenantId: f.tenant_id, fichaje: f, actorId: null, accion: 'objetivo', datos: { llevado, objetivo: f.objetivo_min } });
   }
   return n;
+}
+
+// 04/12/2026: al fichar la entrada (o volver de la pausa), quien lo tiene marcado (users.config.fichajeAdmin: Alba, José)
+// queda fichado solo en «🗂️ Administración / oficina», si no tiene ya un trabajo en marcha
+export async function empezarAdministracion(tenantId, userId, ts, req) {
+  const u = await one('SELECT config FROM users WHERE id=$1 AND tenant_id=$2', [userId, tenantId]);
+  if (!u || !(u.config || {}).fichajeAdmin) return null;
+  if (await one('SELECT 1 FROM fichajes WHERE tenant_id=$1 AND user_id=$2 AND fin IS NULL AND NOT anulado', [tenantId, userId])) return null;
+  const f = await one(`INSERT INTO fichajes(tenant_id,user_id,ot_id,ot_num,matricula,vehiculo,linea_id,linea_txt,objetivo_min,inicio,creado_por)
+    VALUES ($1,$2,'NP','','','','administracion','Administración / oficina',0,$3,$2) ON CONFLICT DO NOTHING RETURNING *`, [tenantId, userId, ts]);
+  if (f) await log(db, { tenantId, fichaje: f, actorId: userId, accion: 'empezar', datos: { por: 'entrada_jornada' }, req });
+  return f;
 }

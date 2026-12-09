@@ -1,0 +1,39 @@
+# Pasa todas las pruebas en cada subida a main. Si salen bien, mueve la rama «probado» a esa versión:
+# el servidor (deploy/vigilante.sh) la mira para avisar en Ajustes → Versión si la versión nueva aún no está probada.
+# Coste: gratis dentro de los 2.000 minutos al mes de GitHub para repos privados (cada pasada, unos 15 min).
+name: Pruebas
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+concurrency:
+  group: pruebas
+  cancel-in-progress: true
+jobs:
+  pruebas:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: reyman_test
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: sudo apt-get update -q && sudo apt-get install -yq ghostscript ffmpeg
+      - run: npm ci
+      - run: npm test
+        env:
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/reyman_test
+          CHROMIUM_PATH: /usr/bin/google-chrome
+          TZ: Europe/Madrid
+      - name: Marcar esta versión como probada
+        run: git push --force origin HEAD:refs/heads/probado

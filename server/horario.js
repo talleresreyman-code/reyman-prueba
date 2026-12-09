@@ -10,7 +10,7 @@ function partes(fecha, zona) {
   return { dia: `${o.year}-${o.month}-${o.day}`, hora: Number(o.hour) % 24, minuto: Number(o.minute), semana: dias[o.weekday] };
 }
 
-async function festivosDe(tenant) {
+export async function festivosDe(tenant) {
   const fest = await one("SELECT filas FROM datasets WHERE tenant_id=$1 AND clave='festivos'", [tenant.id]);
   return new Set(((fest && fest.filas) || []).map(r => String(r.fecha || r).slice(0, 10)));
 }
@@ -51,4 +51,21 @@ export async function esHorarioLaboral(tenant, ahora = new Date()) {
   let fin = p.semana === 5 ? h.v[1] : finLJ;
   if (festivos.has(manana)) fin = Math.min(fin, h.visperas);
   return p.hora >= ini && p.hora < fin;
+}
+
+// Días transcurridos entre dos fechas contando solo días laborables (sin sábados, domingos ni festivos), con decimales
+export async function diasLaborables(tenant, desde, hasta = new Date(), festivos = null) {
+  const h = Object.assign({}, HORARIO_BASE, (tenant.config || {}).horario || {});
+  const fest = festivos || await festivosDe(tenant);
+  let ms = 0, dia = partes(desde, h.zona).dia;
+  for (let i = 0; i < 400; i++) {
+    const ini = horaLocal(dia, 0, h.zona);
+    if (ini >= hasta) break;
+    const sig = partes(new Date(ini.getTime() + 36 * 36e5), h.zona).dia;
+    const fin = horaLocal(sig, 0, h.zona);
+    const p = partes(new Date(ini.getTime() + 12 * 36e5), h.zona);
+    if (p.semana <= 5 && !fest.has(dia)) ms += Math.max(0, Math.min(fin, hasta) - Math.max(ini, desde));
+    dia = sig;
+  }
+  return ms / 864e5;
 }

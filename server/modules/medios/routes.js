@@ -2,6 +2,7 @@
 // (las fotos ya llegan reducidas del móvil; los vídeos se comprimen aquí con ffmpeg a 720p) solo hasta que n8n
 // los copia a OneDrive esa noche; después en el VPS queda solo la miniatura y el original se trae de OneDrive al abrirlo,
 // se pueden enviar al cliente con un enlace y marcar para el presupuesto. Cada noche n8n copia a OneDrive.
+import { normTel, recordarTel, emailValido } from '../taller/telefonos.js';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -55,7 +56,7 @@ async function duracion(f) {
 }
 
 // Guarda el cuerpo de la petición (flujo) en un archivo, cortando si pasa del límite
-async function guardarFlujo(flujo, destino, max) {
+export async function guardarFlujo(flujo, destino, max) {
   let n = 0;
   const contador = new Transform({ transform(trozo, enc, cb) { n += trozo.length; if (n > max) return cb(new Error('demasiado_grande')); cb(null, trozo); } });
   await fsp.mkdir(path.dirname(destino), { recursive: true });
@@ -86,14 +87,15 @@ async function procesarVideo(id, original, baseRel) {
     [final, tieneMini ? mini : '', st.size, await duracion(ruta(final)), id]);
 }
 
-async function miniFoto(origRel, baseRel) {
+export async function miniFoto(origRel, baseRel) {
   const mini = baseRel + '_m.jpg';
   const r = await ejecutar('ffmpeg', ['-y', '-v', 'error', '-i', ruta(origRel), '-vf', "scale='min(480,iw)':-2", '-q:v', '5', ruta(mini)], 60000);
   return r.ok ? mini : '';
 }
 
+const MOMENTOS = ['recepcion', 'diagnostico', 'final'];
 const fila = (m, req) => ({
-  id: Number(m.id), ot: m.ot_id, tipo: m.tipo, estado: m.estado, nota: m.nota, presupuesto: m.en_presupuesto,
+  id: Number(m.id), ot: m.ot_id, tipo: m.tipo, estado: m.estado, nota: m.nota, presupuesto: m.en_presupuesto, momento: m.momento || '',
   bytes: Number(m.bytes), duracion: m.duracion == null ? null : Number(m.duracion), quien: m.quien || '', cuando: m.created_at,
   enviado: m.enviado_en, url: '/api/medios/' + m.id + '/archivo', mini: m.miniatura ? '/api/medios/' + m.id + '/mini' : null,
   enlace: config.urlPublica + '/m/' + m.token,
@@ -114,7 +116,7 @@ async function datosOT(tenantId, otId) {
 // El archivo original solo se queda en el VPS hasta que se copia a OneDrive (esa misma noche).
 // Si después alguien lo abre, se trae de OneDrive a través de n8n y se guarda hasta la noche siguiente.
 const trayendo = new Map();
-async function asegurarLocal(tenant, m) {
+export async function asegurarLocal(tenant, m) {
   if (!m.archivo) return false;
   if (await fsp.stat(ruta(m.archivo)).then(() => true, () => false)) return true;
   if (!m.ruta_onedrive) return false;
@@ -139,7 +141,16 @@ async function asegurarLocal(tenant, m) {
 }
 const tenantDe = id => one('SELECT * FROM tenants WHERE id=$1', [id]);
 
-async function servirArchivo(reply, rel, mime, req) {
+// Imagen de una foto para meterla en un PDF (informe para el cliente): el original si es JPG/PNG (se trae de OneDrive si hace falta);
+// si no se puede, la miniatura (JPG). Devuelve la ruta en disco o null.
+export async function imagenParaPdf(tenant, m) {
+  if (!m || m.tipo !== 'foto') return null;
+  if (/^image\/(jpeg|png)$/.test(m.mime || 'image/jpeg') && await asegurarLocal(tenant, m)) return ruta(m.archivo);
+  if (m.miniatura && await fsp.stat(ruta(m.miniatura)).then(() => true, () => false)) return ruta(m.miniatura);
+  return null;
+}
+
+export async function servirArchivo(reply, rel, mime, req) {
   const f = ruta(rel);
   const st = await fsp.stat(f).catch(() => null);
   if (!st) return reply.code(404).send({ ok: false, error: 'Archivo no encontrado' });
@@ -178,9 +189,11 @@ export function registrar(app) {
     const o = await datosOT(req.tenant.id, qy.ot);
     if (!o) return reply.code(404).send({ ok: false, error: 'Esa OT no está abierta' });
     const token = crypto.randomBytes(18).toString('base64url');
-    const m = await one(`INSERT INTO ot_medios(tenant_id,ot_id,num_ot,matricula,tipo,estado,mime,nota,token,subido_por)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
-      [req.tenant.id, String(o.idOT), o.NumOT || '', o.Matricula || '', tipo, tipo === 'video' ? 'procesando' : 'listo', ct, String(qy.nota || '').slice(0, 300), token, req.user.id]);
+    // momento (opcional): recepción, diagnóstico o final; lo ve el cliente en el enlace del presupuesto
+    const momento = MOMENTOS.includes(String(qy.momento || '')) ? String(qy.momento) : '';
+    const m = await one(`INSERT INTO ot_medios(tenant_id,ot_id,num_ot,matricula,tipo,estado,mime,nota,token,subido_por,momento)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
+      [req.tenant.id, String(o.idOT), o.NumOT || '', o.Matricula || '', tipo, tipo === 'video' ? 'procesando' : 'listo', ct, String(qy.nota || '').slice(0, 300), token, req.user.id, momento]);
     const baseRel = path.join(String(req.tenant.id), ahoraMes(), String(o.idOT), String(m.id));
     try {
       if (tipo === 'foto') {
@@ -232,6 +245,7 @@ export function registrar(app) {
     const b = req.body || {};
     if (b.presupuesto !== undefined) await q('UPDATE ot_medios SET en_presupuesto=$1 WHERE id=$2', [!!b.presupuesto, m.id]);
     if (b.nota !== undefined) await q('UPDATE ot_medios SET nota=$1 WHERE id=$2', [String(b.nota).slice(0, 300), m.id]);
+    if (b.momento !== undefined) await q('UPDATE ot_medios SET momento=$1 WHERE id=$2', [MOMENTOS.includes(String(b.momento)) ? String(b.momento) : '', m.id]);
     await auditar(req.tenant.id, req.user.id, 'medio_cambiado', { id: Number(m.id), ot: m.num_ot, presupuesto: b.presupuesto, nota: b.nota });
     return { ok: true };
   });
@@ -250,9 +264,29 @@ export function registrar(app) {
   app.post('/api/medios/:id/enviar', { preHandler: requiere('taller.fotos_enviar') }, async (req, reply) => {
     const m = await delTaller(req, reply); if (!m) return;
     const o = await datosOT(req.tenant.id, m.ot_id);
+    // 04/12/2026: por correo, desde el Gmail del taller: enlace (y la foto adjunta si no es muy grande)
+    if ((req.body || {}).canal === 'correo') {
+      const para = String(req.body.email || '').split(/[,;\s]+/).filter(Boolean);
+      if (!para.length || !para.every(emailValido)) return reply.code(400).send({ ok: false, error: 'Pon un correo válido' });
+      if ((req.user.config || {}).prueba) return reply.code(403).send({ ok: false, error: 'Usuario de prueba: no se envía nada a clientes' });
+      const { enviarCorreo } = await import('../../n8n.js');
+      const { empresa } = await import('../../empresa.js');
+      const emp = empresa(req.tenant).nombre || req.tenant.nombre || '', enlace = config.urlPublica + '/m/' + m.token, que = m.tipo === 'video' ? 'un vídeo' : 'una foto';
+      const adj = [];
+      if (m.tipo !== 'video' && Number(m.bytes) < 8e6 && await asegurarLocal(req.tenant, m).catch(() => false)) adj.push({ nombre: 'foto_' + (m.matricula || '') + '_' + m.id + path.extname(m.archivo), tipo: m.mime, datos: await fsp.readFile(ruta(m.archivo)) });
+      const env = await enviarCorreo(req.tenant, { para: para.join(','), asunto: (m.tipo === 'video' ? 'Vídeo' : 'Foto') + ' de tu vehículo ' + (m.matricula || '') + ' · ' + emp, remitente: emp, adjuntos: adj,
+        texto: 'Hola' + (o && o.NombreCliente ? ' ' + String(o.NombreCliente).split(/[ ,]/)[0] : '') + ':\n\nTe enviamos ' + que + ' de tu vehículo ' + (m.matricula || '') + (m.nota ? ' (' + m.nota + ')' : '') + '. Puedes verl' + (m.tipo === 'video' ? 'o' : 'a') + ' aquí:\n' + enlace + '\n\n' + emp });
+      if (!env.ok) return reply.code(502).send({ ok: false, error: env.error || 'No se pudo enviar el correo' });
+      await q('UPDATE ot_medios SET enviado_en=now() WHERE id=$1', [m.id]);
+      await auditar(req.tenant.id, req.user.id, 'medio_enviado', { id: Number(m.id), ot: m.num_ot, matricula: m.matricula, canal: 'correo' });
+      return { ok: true, correo: true, msg: 'Enviado por correo a ' + para.join(', ') };
+    }
     await q('UPDATE ot_medios SET enviado_en=now() WHERE id=$1', [m.id]);
     await auditar(req.tenant.id, req.user.id, 'medio_enviado', { id: Number(m.id), ot: m.num_ot, matricula: m.matricula });
-    return { ok: true, enlace: config.urlPublica + '/m/' + m.token, movil: (o && o.Movil) || '', matricula: m.matricula };
+    // teléfono elegido en la app (o el móvil de GemiCar); se devuelve en formato internacional para wa.me
+    const tel = (req.body || {}).telefono ? normTel(req.body.telefono) : normTel(o && o.Movil);
+    if ((req.body || {}).telefono && tel && o) await recordarTel(req.tenant.id, o, tel, req.user.id);
+    return { ok: true, enlace: config.urlPublica + '/m/' + m.token, movil: (o && o.Movil) || '', telefono: tel, matricula: m.matricula };
   });
 
   // Página pública para el cliente (enlace largo e imposible de adivinar; caduca a los 2 años, como el archivo)
@@ -319,9 +353,10 @@ export async function limpiarCopiados() {
   return n;
 }
 
-// Conservación: a los 2 años se borra la miniatura del VPS (la copia de OneDrive queda en OneDrive)
+// Conservación: a los 2 años se borra la miniatura del VPS (la copia de OneDrive queda en OneDrive).
+// Lo que nunca llegó a OneDrive no se borra: el del VPS es el único que hay.
 export async function purgar() {
-  const ms = await all(`SELECT * FROM ot_medios WHERE borrado_en IS NULL AND created_at < now() - ($1 || ' days')::interval`, [String(CONSERVAR_DIAS)]);
+  const ms = await all(`SELECT * FROM ot_medios WHERE borrado_en IS NULL AND copiado_en IS NOT NULL AND created_at < now() - ($1 || ' days')::interval`, [String(CONSERVAR_DIAS)]);
   for (const m of ms) {
     for (const f of [m.archivo, m.miniatura]) if (f) await fsp.rm(ruta(f), { force: true }).catch(() => {});
     await q('UPDATE ot_medios SET borrado_en=now() WHERE id=$1', [m.id]);

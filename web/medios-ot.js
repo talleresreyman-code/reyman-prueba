@@ -32,10 +32,11 @@ function duracionVideo(f) {
   });
 }
 
-function subir(ot, blob, tipo, alProgreso) {
+const MOMENTO = { recepcion: '🚗 Recepción', diagnostico: '🔍 Diagnóstico', final: '✅ Final' };
+function subir(ot, blob, tipo, alProgreso, momento = '') {
   return new Promise(res => {
     const x = new XMLHttpRequest();
-    x.open('POST', '/api/medios?ot=' + encodeURIComponent(ot));
+    x.open('POST', '/api/medios?ot=' + encodeURIComponent(ot) + (momento ? '&momento=' + momento : ''));
     x.setRequestHeader('Content-Type', tipo);
     x.upload.onprogress = e => { if (e.lengthComputable) alProgreso(e.loaded / e.total); };
     x.onload = () => { let j; try { j = JSON.parse(x.responseText); } catch (e) { j = { ok: false, error: 'Respuesta no válida' }; } res(j); };
@@ -44,8 +45,10 @@ function subir(ot, blob, tipo, alProgreso) {
   });
 }
 
+import { elegirEnvio } from './elegir-envio.js';
+
 export function crearMedios({ api, esc, toast, repintar }) {
-  const st = { ot: null, info: null, lista: [], puedeEnviar: false, subiendo: [], ver: null, cargando: false };
+  const st = { ot: null, info: null, lista: [], puedeEnviar: false, subiendo: [], ver: null, cargando: false, momento: '' };
 
   async function cargar() {
     if (!st.ot) return;
@@ -54,6 +57,54 @@ export function crearMedios({ api, esc, toast, repintar }) {
     st.cargando = false; repintar();
     // si hay vídeos preparándose, se vuelve a mirar en unos segundos
     if (st.lista.some(m => m.estado === 'procesando')) setTimeout(() => { if (st.ot) cargar(); }, 6000);
+  }
+
+  // 25/11/2026 (iPhone): tres selectores FIJOS en el <body> (no se borran ni se redibujan) y los botones son <label for="…">:
+  // el propio navegador abre la cámara o la galería al tocar, sin depender de un clic hecho por programa (que iOS a veces ignora).
+  const SEL = { foto: 'medSelFoto', video: 'medSelVideo', galeria: 'medSelGal' };
+  let propios = new Set();
+  function asegurarSelectores() {
+    for (const [tipo, id] of Object.entries(SEL)) {
+      const ya = document.getElementById(id);
+      if (ya && propios.has(ya)) continue;
+      if (ya) ya.remove();   // de otra pantalla de Taller anterior: se cambia por el de esta
+
+      const i = document.createElement('input');
+      i.type = 'file'; i.id = id; i.className = 'fsel';
+      if (tipo === 'foto') { i.accept = 'image/*'; i.setAttribute('capture', 'environment'); }
+      else if (tipo === 'video') { i.accept = 'video/*'; i.setAttribute('capture', 'environment'); }
+      else { i.accept = 'image/*,video/*'; i.multiple = true; }
+      i.addEventListener('change', async () => {
+        const files = [...(i.files || [])];
+        if (!st.ot) { i.value = ''; return; }
+        if (!files.length) { toast('No ha llegado ninguna foto. Si estaba en iCloud, espera a que se descargue y vuelve a elegirla.'); return; }
+        toast('Subiendo ' + files.length + (files.length === 1 ? ' archivo…' : ' archivos…'));
+        try { await anadir(files); } catch (err) { toast('No se pudo subir: ' + ((err && err.message) || err)); }
+        i.value = '';   // para poder elegir otra vez el mismo archivo
+      });
+      document.body.appendChild(i); propios.add(i);
+    }
+  }
+  asegurarSelectores();
+
+  // (de reserva) Selector creado al pulsar
+  function elegir(tipo) {
+    let i = document.getElementById('medSelector');
+    if (i) i.remove();
+    i = document.createElement('input');
+    i.type = 'file'; i.id = 'medSelector'; i.className = 'fsel';
+    if (tipo === 'foto') { i.accept = 'image/*'; i.setAttribute('capture', 'environment'); }
+    else if (tipo === 'video') { i.accept = 'video/*'; i.setAttribute('capture', 'environment'); }
+    else { i.accept = 'image/*,video/*'; i.multiple = true; }
+    i.addEventListener('change', async () => {
+      const files = [...(i.files || [])];
+      setTimeout(() => i.remove(), 1000);
+      if (!files.length) { toast('No ha llegado ninguna foto. Si estaba en iCloud, espera a que se descargue y vuelve a elegirla.'); return; }
+      toast('Subiendo ' + files.length + (files.length === 1 ? ' archivo…' : ' archivos…'));
+      try { await anadir(files); } catch (err) { toast('No se pudo subir: ' + ((err && err.message) || err)); }
+    });
+    document.body.appendChild(i);
+    i.click();
   }
 
   async function anadir(files) {
@@ -68,7 +119,7 @@ export function crearMedios({ api, esc, toast, repintar }) {
       st.subiendo.push(item); repintar();
       let blob = f;
       if (tipo.startsWith('image/')) { blob = await reducir(f); if (blob !== f) tipo = 'image/jpeg'; }
-      const r = await subir(ot, blob, tipo, p => { item.pct = Math.round(p * 100); const b = document.querySelector('[data-subida="' + st.subiendo.indexOf(item) + '"]'); if (b) b.style.width = item.pct + '%'; });
+      const r = await subir(ot, blob, tipo, p => { item.pct = Math.round(p * 100); const b = document.querySelector('[data-subida="' + st.subiendo.indexOf(item) + '"]'); if (b) b.style.width = item.pct + '%'; }, st.momento);
       st.subiendo.splice(st.subiendo.indexOf(item), 1);
       if (!r.ok) toast(r.error || 'No se pudo subir');
       else { toast(r.medio.tipo === 'video' ? '🎬 Vídeo subido. Se está preparando…' : '📷 Foto guardada'); try { navigator.vibrate && navigator.vibrate(50); } catch (e) {} }
@@ -83,7 +134,7 @@ export function crearMedios({ api, esc, toast, repintar }) {
     const img = m.mini ? '<img src="' + m.mini + '" loading="lazy" alt="">' : '<span class="mtipo">' + (m.tipo === 'video' ? '🎬' : '📷') + '</span>';
     return '<button class="mfoto' + (m.estado !== 'listo' ? ' prep' : '') + '" data-mver="' + i + '">' + img +
       (m.tipo === 'video' ? '<i class="mplay">' + (m.estado === 'procesando' ? '⏳' : m.estado === 'error' ? '⚠️' : '▶') + '</i>' : '') +
-      (m.presupuesto ? '<i class="mpre">📎</i>' : '') + (m.enviado ? '<i class="menv">✓</i>' : '') + '</button>';
+      (m.presupuesto ? '<i class="mpre">📎</i>' : '') + (m.enviado ? '<i class="menv">✓</i>' : '') + (m.momento ? '<i class="mmomi">' + MOMENTO[m.momento].split(' ')[0] + '</i>' : '') + '</button>';
   }
 
   function visor() {
@@ -100,6 +151,7 @@ export function crearMedios({ api, esc, toast, repintar }) {
       '<button class="bt ' + (m.presupuesto ? 'ok' : 'sec') + '" data-mpre="1">📎 ' + (m.presupuesto ? 'En el presupuesto' : 'Para el presupuesto') + '</button>' +
       (st.puedeEnviar && m.estado === 'listo' ? '<button class="bt pri" data-menviar="1">💬 Enviar al cliente</button>' : '') +
       (m.estado === 'listo' ? '<button class="bt sec" data-mcompartir="1">↗ Compartir</button>' : '') +
+      '<button class="bt sec" data-mmomv="1">' + (m.momento ? MOMENTO[m.momento] : '🏷️ Momento') + '</button>' +
       '<button class="bt sec" data-mnota="1">✏️ Nota</button>' +
       (m.borrable ? '<button class="bt sec mborrar" data-mborrar="1">🗑 Borrar</button>' : '') + '</div></div>';
   }
@@ -111,10 +163,13 @@ export function crearMedios({ api, esc, toast, repintar }) {
     let h = '<div class="hoja-fondo" data-mcerrar="1"></div><div class="hoja"><div class="hoja-tit"><span class="plate">' + esc(o.mat || '—') + '</span><b>📷 Fotos y vídeos</b></div>' +
       // Botones separados: con «capture» el móvil y la tablet abren directamente la cámara
       // (en Android, un selector con «multiple» no ofrece la cámara)
-      '<div class="madds"><label class="bt pri madd"><input type="file" accept="image/*" capture="environment" data-msubir="1" hidden>📷 Hacer foto</label>' +
-      '<label class="bt pri madd"><input type="file" accept="video/*" capture="environment" data-msubir="1" hidden>🎥 Grabar vídeo</label>' +
-      '<label class="bt sec madd"><input type="file" accept="image/*,video/*" multiple data-msubir="1" hidden>🖼️ Galería</label></div>' +
-      '<div class="mayuda">Hasta 1 minuto por vídeo. Las fotos se reducen solas para que suban rápido.</div>';
+      // 23/11/2026: el selector de archivos no va dentro de la hoja (que se redibuja): se crea en el <body> al pulsar
+      // (en iPhone, si el selector desaparece mientras la galería está abierta, «Añadir» no hace nada)
+      '<div class="madds"><label for="medSelFoto" class="bt pri madd" role="button">📷 Hacer foto</label>' +
+      '<label for="medSelVideo" class="bt pri madd" role="button">🎥 Grabar vídeo</label>' +
+      '<label for="medSelGal" class="bt sec madd" role="button">🖼️ Galería</label></div>' +
+      '<div class="mmom"><span>Para el cliente (opcional):</span>' + Object.entries(MOMENTO).map(([k, t]) => '<button type="button" class="chip' + (st.momento === k ? ' on' : '') + '" data-mmom="' + k + '">' + t + '</button>').join('') + '</div>' +
+      '<div class="mayuda">Hasta 1 minuto por vídeo. Las fotos se reducen solas para que suban rápido. Con un momento marcado, el cliente la ve en el enlace de su presupuesto (recepción, diagnóstico o final).</div>';
     h += st.subiendo.map((s, i) => '<div class="msub"><span>⬆ ' + esc(s.nombre) + '</span><div class="tbarra"><i data-subida="' + i + '" style="width:' + s.pct + '%"></i></div></div>').join('');
     if (st.cargando && !st.lista.length) h += '<div class="vacio" style="padding:20px">Cargando…</div>';
     else if (!st.lista.length && !st.subiendo.length) h += '<div class="vacio" style="padding:20px"><b>📷</b>Todavía no hay fotos de este coche.</div>';
@@ -123,12 +178,22 @@ export function crearMedios({ api, esc, toast, repintar }) {
   }
 
   async function enviar(m) {
-    const r = await api('POST', '/api/medios/' + m.id + '/enviar');
+    // primero se elige el teléfono (GemiCar, otro de la ficha, uno usado antes o uno nuevo)
+    const tl = await api('GET', '/api/taller/' + encodeURIComponent(st.ot) + '/telefonos').catch(() => ({ ok: false }));
+    const dest = await elegirEnvio({ esc, titulo: (m.tipo === 'video' ? 'Vídeo' : 'Foto') + ' del ' + ((st.info && st.info.mat) || 'vehículo'), telefonos: (tl.ok && tl.telefonos) || [], emails: (tl.ok && tl.emails) || [] });
+    if (!dest) return;
+    if (dest.canal === 'correo') {
+      const rc = await api('POST', '/api/medios/' + m.id + '/enviar', { canal: 'correo', email: dest.email }).catch(() => ({ ok: false, error: 'Sin conexión' }));
+      if (!rc.ok) return toast(rc.error || 'No se pudo enviar', 'err');
+      m.enviado = new Date().toISOString(); toast('✉️ ' + rc.msg); return repintar();
+    }
+    const telefono = dest.telefono;
+    const r = await api('POST', '/api/medios/' + m.id + '/enviar', { telefono });
     if (!r.ok) return toast(r.error || 'No se pudo');
     m.enviado = new Date().toISOString();
     const txt = 'Hola, le enviamos ' + (m.tipo === 'video' ? 'un vídeo' : 'una foto') + ' de su vehículo ' + (r.matricula || '') + ': ' + r.enlace + '\nTalleres Reyman';
-    const tel = String(r.movil || '').replace(/\D/g, '');
-    if (tel.length === 9) window.open('https://wa.me/34' + tel + '?text=' + encodeURIComponent(txt), '_blank');
+    const tel = String(r.telefono || '').replace(/\D/g, '');
+    if (tel.length >= 8) window.open('https://wa.me/' + tel + '?text=' + encodeURIComponent(txt), '_blank');
     else if (navigator.share) navigator.share({ text: txt }).catch(() => {});
     else { try { await navigator.clipboard.writeText(txt); toast('El cliente no tiene móvil en GemiCar. Enlace copiado.'); } catch (e) { toast(r.enlace); } }
     repintar();
@@ -146,22 +211,31 @@ export function crearMedios({ api, esc, toast, repintar }) {
 
   return {
     get abierto() { return !!st.ot; },
-    abrir(ot, info) { st.ot = ot; st.info = info; st.lista = []; st.ver = null; st.cargando = true; repintar(); cargar(); },
+    abrir(ot, info) { asegurarSelectores(); st.ot = ot; st.info = info; st.momento = (info && info.momento) || ''; st.lista = []; st.ver = null; st.cargando = true; repintar(); cargar(); },
     html,
     async cambio(e) {
       const t = e.target.closest('[data-msubir]'); if (!t) return false;
-      const files = [...t.files]; t.value = '';
-      if (files.length) await anadir(files);
+      const files = [...(t.files || [])]; t.value = '';
+      // nunca en silencio: si el móvil no entrega nada o algo falla, se dice
+      if (!files.length) { toast('No ha llegado ninguna foto. Si estaba en iCloud, espera a que se descargue y vuelve a elegirla.'); return true; }
+      toast('Subiendo ' + files.length + (files.length === 1 ? ' archivo…' : ' archivos…'));
+      try { await anadir(files); } catch (err) { toast('No se pudo subir: ' + ((err && err.message) || err)); }
       return true;
     },
     async click(e) {
       let t;
+      if ((t = e.target.closest('[data-mpick]'))) { elegir(t.dataset.mpick); return true; }
+      if ((t = e.target.closest('[data-mmom]'))) { st.momento = st.momento === t.dataset.mmom ? '' : t.dataset.mmom; repintar(); return true; }
       if ((t = e.target.closest('[data-mcerrar]'))) { if (st.ver != null) st.ver = null; else { st.ot = null; } repintar(); return true; }
       if ((t = e.target.closest('[data-mver]'))) { st.ver = Number(t.dataset.mver); repintar(); return true; }
       if ((t = e.target.closest('[data-mpaso]'))) { st.ver = Math.max(0, Math.min(st.lista.length - 1, st.ver + Number(t.dataset.mpaso))); repintar(); return true; }
       const m = st.ver != null ? st.lista[st.ver] : null;
       if (!m) return !!e.target.closest('.hoja, .mvisor');
       if ((t = e.target.closest('[data-mpre]'))) { const r = await api('PATCH', '/api/medios/' + m.id, { presupuesto: !m.presupuesto }); if (r.ok) { m.presupuesto = !m.presupuesto; toast(m.presupuesto ? '📎 Irá con el presupuesto' : 'Quitada del presupuesto'); } else toast(r.error); repintar(); return true; }
+      if ((t = e.target.closest('[data-mmomv]'))) {
+        const orden = ['', 'recepcion', 'diagnostico', 'final'], sig = orden[(orden.indexOf(m.momento || '') + 1) % orden.length];
+        const r = await api('PATCH', '/api/medios/' + m.id, { momento: sig }); if (r.ok) { m.momento = sig; toast(sig ? 'Momento: ' + MOMENTO[sig] : 'Sin momento'); } repintar(); return true;
+      }
       if ((t = e.target.closest('[data-menviar]'))) { await enviar(m); return true; }
       if ((t = e.target.closest('[data-mcompartir]'))) { await compartir(m); return true; }
       if ((t = e.target.closest('[data-mnota]'))) { const n = prompt('Nota para esta ' + (m.tipo === 'video' ? 'grabación' : 'foto') + ' (p. ej. «golpe en la aleta delantera»)', m.nota || ''); if (n == null) return true; const r = await api('PATCH', '/api/medios/' + m.id, { nota: n }); if (r.ok) m.nota = n.slice(0, 300); else toast(r.error); repintar(); return true; }

@@ -3,7 +3,7 @@
 export default {
   async mount(el, ctx) {
     const { api, toast, esc } = ctx;
-    const st = { d: null, g: null, tab: 'com', sub: 'nuevo', abierto: null, enviando: false };
+    const st = { d: null, g: null, tab: 'com', sub: 'nuevo', abierto: null, enviando: false, adj: [] };
     const fecha = s => s ? new Date(s).toLocaleDateString('es-ES', { day: 'numeric', month: 'short', year: 'numeric' }) : '';
     const fh = s => s ? new Date(s).toLocaleString('es-ES', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
     const kb = n => n > 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB';
@@ -32,6 +32,62 @@ export default {
         '</div><div class="ay-pie">Si pierdes el móvil, entra con un código de recuperación y pulsa «Cambiar de móvil». Si no tienes códigos, pide a administración que reinicie tu verificación.</div>';
     }
     async function cargarSeguridad() { const r = await api('GET', '/api/2fa/mio'); if (r.ok) st.seg = r; }
+    // Widgets del iPhone / iPad (Scriptable): códigos de solo lectura, uno por dispositivo
+    function pintarWidgets() {
+      const w = st.wid;
+      if (!w) return '<div class="vacio">Cargando…</div>';
+      const nuevo = st.widNuevo ? '<div class="pa-form" style="border:2px solid var(--pri,#005898)"><b>🔑 Tu código nuevo</b><span>Cópialo ahora y pégalo en Scriptable. No se volverá a mostrar.</span>' +
+        '<input readonly id="wgCodigo" value="' + esc(st.widNuevo) + '" style="font-family:monospace;font-size:13px"><div class="seg-bot"><button class="bt pri" id="wgCopiarCod">📋 Copiar código</button></div></div>' : '';
+      return '<div class="pa-form"><b>📱 Widgets en la pantalla del iPhone / iPad</b>' +
+        '<span>Con la app <b>Scriptable</b> puedes ver de un vistazo, sin abrir la App Reyman, lo que ya ves aquí: coches en el taller, avisos, quién está trabajando, tu trabajo en marcha o la productividad. El widget solo lee; no puede cambiar nada.</span>' +
+        '<ol style="margin:4px 0 0 18px;padding:0;line-height:1.5"><li>Pulsa <b>Copiar el script</b>. En Scriptable toca <b>+</b>, pega y llámalo «Reyman Widget».</li>' +
+        '<li>Pulsa <b>Crear código</b> y cópialo. Abre el script en Scriptable → «Pegar código de widget».</li>' +
+        '<li>En la pantalla de inicio: mantén pulsado → <b>+</b> → Scriptable. En «Editar widget» elige el script y en <b>Parameter</b> escribe <code>resumen</code>, <code>taller</code>, <code>avisos</code>, <code>fichajes</code>, <code>mio</code> o <code>indicadores</code>.</li></ol>' +
+        '<div class="seg-bot"><button class="bt sec" id="wgScript">📋 Copiar el script</button><a class="bt sec" href="/widget/Reyman-Widget.js" download="Reyman Widget.js">⬇ Descargar</a><button class="bt pri" id="wgCrear">🔑 Crear código</button></div></div>' +
+        nuevo +
+        '<div class="pa-form"><b>Mis códigos (' + w.codigos.length + ' de ' + w.max + ')</b>' +
+        (w.codigos.length ? w.codigos.map(c => '<div class="pa-dest"><div><span>📱 ' + esc(c.nombre) + '</span><span>creado ' + fecha(c.creado) + ' · ' + (c.ultimo_uso ? 'último uso ' + fh(c.ultimo_uso) : 'sin usar todavía') + '</span></div><button class="bt sec" data-wganular="' + c.id + '">Anular</button></div>').join('')
+          : '<span style="color:var(--mut)">Ninguno. Si pierdes el móvil, anula aquí su código.</span>') + '</div>';
+    }
+    async function cargarWidgets() { const r = await api('GET', '/api/widget/codigos'); if (r.ok) st.wid = r; }
+    async function copiar(txt) {
+      try { await navigator.clipboard.writeText(txt); return true; } catch (e) {
+        const ta = document.createElement('textarea'); ta.value = txt; ta.style.position = 'fixed'; ta.style.opacity = '0'; document.body.appendChild(ta); ta.select();
+        let ok = false; try { ok = document.execCommand('copy'); } catch (x) {} ta.remove(); return ok;
+      }
+    }
+    // Adjuntos de los comunicados (fotos, vídeos y documentos)
+    const icoDoc = n => /\.pdf$/i.test(n) ? '📕' : /\.(xlsx?|ods|csv)$/i.test(n) ? '📊' : /\.(docx?|odt|txt)$/i.test(n) ? '📝' : '📄';
+    function adjHtml(as) {
+      if (!as || !as.length) return '';
+      const fotos = as.filter(a => a.tipo === 'foto'), videos = as.filter(a => a.tipo === 'video'), docs = as.filter(a => a.tipo === 'doc');
+      return '<div class="pa-adjv">' +
+        (fotos.length ? '<div class="pa-adjf">' + fotos.map(a => '<a href="' + a.url + '" target="_blank" rel="noopener" title="' + esc(a.nombre) + '"><img src="' + a.url + '" loading="lazy" alt=""></a>').join('') + '</div>' : '') +
+        videos.map(a => '<video src="' + a.url + '" controls playsinline preload="metadata"></video>').join('') +
+        docs.map(a => '<div class="pa-fila"><div class="pa-info"><b>' + icoDoc(a.nombre) + ' ' + esc(a.nombre) + '</b><small>' + kb(a.bytes) + '</small></div><a class="bt sec" href="' + a.url + '" target="_blank" rel="noopener" title="Abrir">👁</a><a class="bt sec" href="' + a.url + '?descargar=1" title="Descargar">⬇</a></div>').join('') +
+        '</div>';
+    }
+    function listaAdj() {
+      if (!st.adj.length) return '';
+      return st.adj.map((a, i) => '<div class="pa-adjq"><span>' + (a.tipo === 'foto' ? '🖼️' : a.tipo === 'video' ? '🎥' : icoDoc(a.nombre)) + ' ' + esc(a.nombre) + ' <small>' + kb(a.bytes) + (a.error ? ' · ⚠️ ' + esc(a.error) : a.id ? '' : ' · subiendo ' + (a.pct || 0) + '%') + '</small></span>' +
+        (a.id || a.error ? '<button class="bt sec" data-adjq="' + i + '" title="Quitar">✕</button>' : '') + (!a.id && !a.error ? '<i style="width:' + (a.pct || 0) + '%"></i>' : '') + '</div>').join('');
+    }
+    const repintarAdj = () => { const c = el.querySelector('#gcAdjList'); if (c) c.innerHTML = listaAdj(); };
+    function subirAdj(f) {
+      const it = { nombre: f.name || 'archivo', bytes: f.size, tipo: /^image\//.test(f.type) ? 'foto' : /^video\//.test(f.type) ? 'video' : 'doc', pct: 0 };
+      const max = it.tipo === 'video' ? 150 : 25;
+      if (st.adj.filter(a => !a.error).length >= 10) return toast('Máximo 10 archivos por comunicado');
+      st.adj.push(it);
+      if (f.size > max * 1048576) { it.error = 'máx. ' + max + ' MB'; return repintarAdj(); }
+      repintarAdj();
+      const x = new XMLHttpRequest();
+      x.open('POST', '/api/personal/adjuntos?nombre=' + encodeURIComponent(it.nombre) + '&mime=' + encodeURIComponent(f.type || ''));
+      x.setRequestHeader('Content-Type', 'application/octet-stream');
+      x.upload.onprogress = e => { if (e.lengthComputable) { it.pct = Math.round(e.loaded / e.total * 100); repintarAdj(); } };
+      x.onload = () => { let r = {}; try { r = JSON.parse(x.responseText); } catch (e) {} if (r.ok) Object.assign(it, r.adjunto); else it.error = r.error || 'no se pudo subir'; repintarAdj(); };
+      x.onerror = () => { it.error = 'sin conexión'; repintarAdj(); };
+      x.send(f);
+    }
     const url = (id, extra) => '/api/personal/docs/' + id + '/archivo' + (extra ? '?' + extra : '');
 
     async function cargar() {
@@ -55,14 +111,16 @@ export default {
       let h = '<div class="seg"><button data-tab="com" class="' + (st.tab === 'com' ? 'on' : '') + '">📢 Comunicados' + (sinLeer ? ' (' + sinLeer + ')' : '') + '</button>' +
         '<button data-tab="doc" class="' + (st.tab === 'doc' ? 'on' : '') + '">📄 Mis documentos' + (pend.length ? ' (' + pend.length + ')' : '') + '</button>' +
         (d.gestiona ? '<button data-tab="gest" class="' + (st.tab === 'gest' ? 'on' : '') + '">🗂️ Gestión</button>' : '') +
-        (seg2 ? '<button data-tab="seg" class="' + (st.tab === 'seg' ? 'on' : '') + '">🔐 Mi seguridad</button>' : '') + '</div>';
-      if (pend.length && st.tab !== 'gest' && st.tab !== 'seg') {
+        (seg2 ? '<button data-tab="seg" class="' + (st.tab === 'seg' ? 'on' : '') + '">🔐 Mi seguridad</button>' : '') +
+        '<button data-tab="wid" class="' + (st.tab === 'wid' ? 'on' : '') + '">📱 Widgets</button></div>';
+      if (pend.length && st.tab !== 'gest' && st.tab !== 'seg' && st.tab !== 'wid') {
         h += '<div class="pa-firmar"><b>✍️ Tienes ' + (pend.length === 1 ? 'un documento' : pend.length + ' documentos') + ' por firmar</b>' +
           pend.map(x => '<div class="pa-doc"><span>' + esc(x.titulo) + '</span><button class="bt pri" data-firmar="' + x.id + '">Firmar</button></div>').join('') + '</div>';
       }
       if (st.tab === 'com') h += pintarComunicados();
       else if (st.tab === 'doc') h += pintarDocumentos();
       else if (st.tab === 'seg') h += pintarSeguridad();
+      else if (st.tab === 'wid') h += pintarWidgets();
       else h += pintarGestion();
       el.innerHTML = h;
     }
@@ -73,9 +131,9 @@ export default {
       return cs.map(c => {
         const ab = st.abierto === c.id;
         return '<div class="pa-com' + (c.leido ? '' : ' nuevo') + '" data-com="' + c.id + '"><h4>' + (c.leido ? '' : '<span class="pt"></span>') + (c.tipo === 'documento' ? '📄 ' : '') + esc(c.titulo) + '</h4>' +
-          '<small>' + fh(c.enviado) + (c.autor ? ' · ' + esc(c.autor) : '') + '</small>' +
+          '<small>' + fh(c.enviado) + (c.autor ? ' · ' + esc(c.autor) : '') + ((c.adjuntos || []).length ? ' · 📎 ' + c.adjuntos.length : '') + '</small>' +
           (ab ? '<div class="pa-cuerpo">' + (c.tipo === 'documento' ? '<p>Tienes un documento nuevo en <b>Mis documentos</b>.</p>' : '') + md(c.cuerpo) +
-            (c.doc_id ? '<button class="bt pri" data-irdoc="1">Ver mis documentos</button>' : '') + '</div>' : '') + '</div>';
+            adjHtml(c.adjuntos) + (c.doc_id ? '<button class="bt pri" data-irdoc="1">Ver mis documentos</button>' : '') + '</div>' : '') + '</div>';
       }).join('');
     }
 
@@ -154,6 +212,11 @@ export default {
       if (st.sub === 'nuevo') {
         h += '<div class="pa-form"><label>Título</label><input type="text" id="gcTit" maxlength="150" placeholder="Ej.: Cierre del taller el 8 de diciembre">' +
           '<label>Texto <small style="font-weight:400;color:var(--mut)">(**negrita** y listas con «- »)</small></label><textarea id="gcTxt" placeholder="Hola a todos:…"></textarea>' +
+          '<label>📎 Fotos, vídeos o documentos <small style="font-weight:400;color:var(--mut)">(opcional)</small></label>' +
+          '<div class="pa-adjb"><label class="bt sec"><input type="file" id="gcFotos" accept="image/*,video/*" multiple class="fsel">📷 Fotos / vídeos</label>' +
+          '<label class="bt sec"><input type="file" id="gcDocs" accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.odt,.ods,.txt,.csv,.zip,application/pdf" multiple class="fsel">📄 Documentos</label></div>' +
+          '<div id="gcAdjList">' + listaAdj() + '</div>' +
+          '<small style="color:var(--mut)">Hasta 10 archivos. Fotos y documentos hasta 25 MB; vídeos hasta 150 MB. Se ven en la app; por correo van adjuntas las fotos y documentos (si no pesan más de 15 MB en total) y los vídeos se abren en la app.</small>' +
           '<label>Para</label>' + users('gc', true) +
           '<label class="pa-chk"><input type="checkbox" id="gcMail" checked> Enviar también por correo a quien lo tenga puesto</label>' +
           '<label class="pa-chk"><input type="checkbox" id="gcProg"> Programar el envío</label><input type="datetime-local" id="gcCuando" class="hide">' +
@@ -174,10 +237,10 @@ export default {
         h += g.comunicados.map(c => {
           const ab = st.abierto === 'g' + c.id;
           return '<div class="pa-com" data-gcom="' + c.id + '"><h4>' + (c.tipo === 'documento' ? '📄 ' : '📢 ') + esc(c.titulo) + '</h4><small>' +
-            (c.estado === 'programado' ? '🕗 Programado para ' + fh(c.programado) : fh(c.enviado)) + ' · ' + esc(c.autor) + (c.estado === 'enviado' ? ' · leído ' + c.leidos + '/' + c.total : '') + (c.por_correo ? ' · ✉️' : '') + '</small>' +
+            (c.estado === 'programado' ? '🕗 Programado para ' + fh(c.programado) : fh(c.enviado)) + ' · ' + esc(c.autor) + (c.estado === 'enviado' ? ' · leído ' + c.leidos + '/' + c.total : '') + (c.por_correo ? ' · ✉️' : '') + ((c.adjuntos || []).length ? ' · 📎 ' + c.adjuntos.length : '') + '</small>' +
             (ab ? '<div class="pa-cuerpo">' + (c.estado === 'programado' ? '<p>Saldrá a ' + (c.para_todos ? 'todos los usuarios activos' : c.total + ' personas') + '.</p>' : '') +
               (c.destinos.length ? '<div class="pa-dest">' + c.destinos.map(d => '<div><span>' + esc(d.nombre) + '</span><span>' + (d.leido ? '✅ leído ' + fh(d.leido) : '⏳ sin leer') + ' · ' + (d.correo ? '✉️ ' + esc(d.correo) : d.error ? '✉️✗ ' + esc(d.error) : c.por_correo ? '✉️ …' : '') + '</span></div>').join('') + '</div>' : '') +
-              (c.tipo === 'comunicado' ? '<details style="margin-top:8px"><summary>Ver texto</summary>' + md(c.cuerpo) + '</details>' : '') +
+              (c.tipo === 'comunicado' ? '<details style="margin-top:8px"><summary>Ver texto' + ((c.adjuntos || []).length ? ' y archivos' : '') + '</summary>' + md(c.cuerpo) + adjHtml(c.adjuntos) + '</details>' : '') +
               '<div class="seg-bot">' + (c.estado === 'programado' ? '<button class="bt pri" data-genviar="' + c.id + '">Enviar ahora</button><button class="bt sec" data-gborrar="' + c.id + '">Borrar</button>' :
                 (c.destinos.some(d => d.error && d.error !== 'sin correo') ? '<button class="bt sec" data-genviar="' + c.id + '">Reintentar correos</button>' : '')) + '</div></div>' : '') + '</div>';
         }).join('');
@@ -210,11 +273,14 @@ export default {
       if (!todos && !destinos.length) return toast('Elige a quién se envía');
       const prog = el.querySelector('#gcProg').checked ? el.querySelector('#gcCuando').value : '';
       if (el.querySelector('#gcProg').checked && !prog) return toast('Pon la fecha y hora del envío');
+      if (st.adj.some(a => !a.id && !a.error)) return toast('Espera a que terminen de subir los archivos');
+      const adjuntos = st.adj.filter(a => a.id).map(a => a.id);
       if (!confirm(prog ? '¿Programar el comunicado?' : '¿Enviar el comunicado a ' + (todos ? 'todos' : destinos.length + ' personas') + '?')) return;
       const b = el.querySelector('#gcEnviar'); b.disabled = true; b.textContent = 'Enviando…';
-      const r = await api('POST', '/api/personal/comunicados', { titulo, cuerpo, destinos, correo: el.querySelector('#gcMail').checked, programado: prog ? new Date(prog).toISOString() : null });
+      const r = await api('POST', '/api/personal/comunicados', { titulo, cuerpo, destinos, correo: el.querySelector('#gcMail').checked, programado: prog ? new Date(prog).toISOString() : null, adjuntos });
       b.disabled = false; b.textContent = 'Enviar comunicado';
       if (!r.ok) return toast(r.error || 'No se pudo enviar');
+      st.adj = [];
       toast(r.programado ? 'Programado' : 'Enviado a ' + r.destinatarios + (r.enviados ? ' · ' + r.enviados + ' correos' : '') + (r.fallos ? ' · ' + r.fallos + ' correos fallaron' : ''));
       st.sub = 'enviados'; await cargarGestion(); pintar();
     }
@@ -239,7 +305,27 @@ export default {
     const onClick = async e => {
       const t = e.target;
       const tab = t.closest('[data-tab]');
-      if (tab) { st.tab = tab.dataset.tab; st.abierto = null; if (st.tab === 'gest' && !st.g) { pintar(); await cargarGestion(); } if (st.tab === 'seg') { pintar(); await cargarSeguridad(); } pintar(); return; }
+      if (tab) { st.tab = tab.dataset.tab; st.abierto = null; if (st.tab === 'gest' && !st.g) { pintar(); await cargarGestion(); } if (st.tab === 'seg') { pintar(); await cargarSeguridad(); } if (st.tab === 'wid') { st.widNuevo = null; pintar(); await cargarWidgets(); } pintar(); return; }
+      if (t.id === 'wgScript') {
+        const r = await fetch('/widget/Reyman-Widget.js', { cache: 'no-cache' }).then(x => x.ok ? x.text() : '').catch(() => '');
+        if (!r) return toast('No se pudo cargar el script');
+        return toast((await copiar(r)) ? 'Script copiado. Pégalo en Scriptable (+)' : 'No se pudo copiar: usa «Descargar»');
+      }
+      if (t.id === 'wgCrear') {
+        const nombre = prompt('Nombre del dispositivo (para reconocerlo después):', /ipad/i.test(navigator.userAgent) ? 'iPad' : 'iPhone');
+        if (nombre === null) return;
+        const r = await api('POST', '/api/widget/codigos', { nombre }); if (!r.ok) return toast(r.error || 'Error');
+        st.widNuevo = r.codigo; await cargarWidgets(); pintar();
+        if (await copiar(r.codigo)) toast('Código creado y copiado');
+        return;
+      }
+      if (t.id === 'wgCopiarCod') return toast((await copiar(st.widNuevo || '')) ? 'Código copiado' : 'Mantén pulsado el código para copiarlo');
+      const wa = t.closest('[data-wganular]');
+      if (wa) {
+        if (!confirm('El widget de ese dispositivo dejará de actualizarse. ¿Anular el código?')) return;
+        const r = await api('DELETE', '/api/widget/codigos/' + wa.dataset.wganular); toast(r.ok ? 'Código anulado' : r.error || 'Error');
+        await cargarWidgets(); pintar(); return;
+      }
       if (t.id === 'sgRec') {
         if (!confirm('Se crearán 8 códigos nuevos y los anteriores dejarán de valer. ¿Seguir?')) return;
         const r = await api('POST', '/api/2fa/recuperacion'); if (!r.ok) return toast(r.error || 'Error');
@@ -255,7 +341,9 @@ export default {
       const sub = t.closest('[data-sub]'); if (sub) { st.sub = sub.dataset.sub; st.abierto = null; pintar(); return; }
       const fi = t.closest('[data-firmar]'); if (fi) { hojaFirma(Number(fi.dataset.firmar)); return; }
       if (t.closest('[data-irdoc]')) { st.tab = 'doc'; pintar(); return; }
-      if (t.closest('a,button,input,label,select,textarea,details')) {
+      const aq = t.closest('[data-adjq]');
+      if (aq) { const it = st.adj[Number(aq.dataset.adjq)]; if (!it) return; st.adj.splice(st.adj.indexOf(it), 1); repintarAdj(); if (it.id) api('DELETE', '/api/personal/adjuntos/' + it.id); return; }
+      if (t.closest('a,button,input,label,select,textarea,details,video')) {
         if (t.id === 'gcEnviar') return enviarComunicado();
         if (t.id === 'gdEnviar') return subirDocumento();
         if (t.id === 'gcTodos') { el.querySelectorAll('.gcU').forEach(i => { i.disabled = t.checked; i.checked = t.checked; }); return; }
@@ -281,11 +369,14 @@ export default {
       if (gc) { const k = 'g' + gc.dataset.gcom; st.abierto = st.abierto === k ? null : k; pintar(); }
     };
     el.addEventListener('click', onClick);
+    const onChange = e => { if (e.target.id === 'gcFotos' || e.target.id === 'gcDocs') { [...e.target.files].forEach(subirAdj); e.target.value = ''; } };
+    el.addEventListener('change', onChange);
     // al volver de abrir un documento en otra pestaña, se refresca (queda marcado como abierto)
-    const onVis = () => { if (!document.hidden && st.tab !== 'gest' && !document.querySelector('.pa-hoja')) cargar(); };
+    const onVis = () => { if (!document.hidden && st.tab !== 'gest' && st.tab !== 'wid' && !document.querySelector('.pa-hoja')) cargar(); };
     document.addEventListener('visibilitychange', onVis);
     if ((location.hash || '').includes('doc')) st.tab = 'doc';
+    if ((location.hash || '').includes('widget')) { st.tab = 'wid'; cargarWidgets().then(() => { if (st.d) pintar(); }); }
     await cargar().catch(() => toast('No se pudo cargar Mi área'));
-    return { destroy() { el.removeEventListener('click', onClick); document.removeEventListener('visibilitychange', onVis); document.querySelectorAll('.pa-hoja').forEach(x => x.remove()); } };
+    return { destroy() { el.removeEventListener('click', onClick); el.removeEventListener('change', onChange); document.removeEventListener('visibilitychange', onVis); document.querySelectorAll('.pa-hoja').forEach(x => x.remove()); } };
   }
 };

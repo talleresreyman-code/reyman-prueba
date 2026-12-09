@@ -8,11 +8,13 @@
 import PDFDocument from 'pdfkit';
 import { all, one, q } from '../../db.js';
 import { requiere, requiereApiKey, auditar } from '../../auth.js';
+import { tiene } from '../../permisos.js';
 import { enviarCorreo } from '../../n8n.js';
+import { notificar } from '../../push.js';
 import { limpiarCacheTenants } from '../../tenants.js';
 import { minutosTeoricos } from '../jornada/calculo.js';
 import { diaLocal } from '../../horario.js';
-import { NO_PRODUCTIVO } from '../tiempos/routes.js';
+import { NO_PRODUCTIVO, npEtiquetas } from '../tiempos/routes.js';
 
 export const modulo = { id: 'indicadores', corto: 'KPIs', titulo: 'Indicadores', icono: 'chart', orden: 27, menu: true, permisos: ['indicadores.ver'] };
 
@@ -45,7 +47,7 @@ export function periodo(qs = {}) {
 export async function mecanicos(tenant) {
   const cfg = configDe(tenant);
   const us = await all(`SELECT u.id, u.nombre, u.activo, u.config, r.clave AS rol FROM users u JOIN roles r ON r.id=u.role_id WHERE u.tenant_id=$1 ORDER BY u.nombre`, [tenant.id]);
-  const conSit = u => Array.isArray((u.config || {}).situaciones) && u.config.situaciones.length > 0;
+  const conSit = u => (Array.isArray((u.config || {}).situaciones) && u.config.situaciones.length > 0) || !!(u.config || {}).mecanico;
   const posibles = us.filter(u => u.activo && !(u.config || {}).prueba && (conSit(u) || u.rol === 'mecanico'));
   const pruebas = new Set(us.filter(u => (u.config || {}).prueba).map(u => u.id));
   const incluidos = Array.isArray(cfg.usuarios) ? cfg.usuarios.map(Number).filter(i => !pruebas.has(i)) : posibles.filter(u => u.rol === 'mecanico').map(u => u.id);
@@ -53,6 +55,7 @@ export async function mecanicos(tenant) {
 }
 
 // ---------- Presencia ----------
+const diaTxt = v => v instanceof Date ? v.toLocaleDateString('en-CA', { timeZone: 'Europe/Madrid' }) : String(v).slice(0, 10);
 async function presenciaMin(tenantId, userIds, desde, hasta) {
   const hoy = diaLocal(new Date());
   const tope = hasta < hoy ? hasta : hoy; // no se cuenta presencia futura
@@ -60,22 +63,50 @@ async function presenciaMin(tenantId, userIds, desde, hasta) {
   const festivos = new Set(((fest && fest.filas) || []).map(r => String(r.fecha || r).slice(0, 10)));
   const cal = {};
   for (const c of await all('SELECT * FROM jornada_calendario WHERE tenant_id=$1 AND user_id = ANY($2) ORDER BY desde DESC, id DESC', [tenantId, userIds])) (cal[c.user_id] = cal[c.user_id] || []).push(c);
-  const aus = await all('SELECT user_id, desde, hasta, tipo FROM indicadores_ausencias WHERE tenant_id=$1 AND user_id = ANY($2) AND hasta >= $3 AND desde <= $4', [tenantId, userIds, desde, hasta]);
+  const aus = await all(`SELECT user_id, desde, hasta, tipo, EXTRACT(EPOCH FROM (hora_hasta - hora_desde)) / 60 AS parcial FROM indicadores_ausencias WHERE tenant_id=$1 AND user_id = ANY($2) AND hasta >= $3 AND desde <= $4`, [tenantId, userIds, desde, hasta]);
   const out = {};
   for (const id of userIds) {
     const r = out[id] = { min: 0, ausenciaMin: 0, porDia: {} };
     for (let d = desde; d <= tope; d = sumaDias(d, 1)) {
       const m = minutosTeoricos(cal[id] || [], d, festivos);
       if (!m) continue;
-      if (aus.some(a => a.user_id === id && String(a.desde).slice(0, 10) <= d && String(a.hasta).slice(0, 10) >= d)) { r.ausenciaMin += m; continue; }
-      r.min += m; r.porDia[d] = m;
+      const delDia = aus.filter(a => a.user_id === id && diaTxt(a.desde) <= d && diaTxt(a.hasta) >= d);
+      if (delDia.some(a => a.parcial == null)) { r.ausenciaMin += m; continue; }
+      const p = Math.min(m, delDia.reduce((s, a) => s + Number(a.parcial || 0), 0)); // ausencia por horas: solo ese tramo
+      r.ausenciaMin += p; r.min += m - p; r.porDia[d] = m - p;
     }
   }
   return out;
 }
 
 // ---------- Cálculo ----------
+// Horas vendidas de la app (01/12/2026, sin GemiCar): la mano de obra de los albaranes de venta de la app (fecha: la de la factura
+// si está facturado; si no, la del albarán). Se rehacen las del albarán cada vez; las de los anulados se quitan.
+export async function vendidasApp(t) {
+  const as = await all(`SELECT a.id, a.ot_ref, a.ot_num, a.matricula, a.lineas, a.dto_general, a.estado, coalesce(a.facturado_en, a.creado_en) AS fecha FROM albaranes_venta a WHERE a.tenant_id=$1`, [t]).catch(() => []);
+  if (!as.length) return 0;
+  const filas = [];
+  for (const a of as) {
+    if (a.estado === 'anulado') continue;
+    const dia = new Date(a.fecha).toLocaleDateString('en-CA', { timeZone: 'Europe/Madrid' });
+    (Array.isArray(a.lineas) ? a.lineas : []).forEach((l, i) => {
+      if (!l || l.tipo !== 'mo') return;
+      const imp = num(l.uds) * num(l.precio) * (1 - num(l.dto) / 100) * (1 - num(a.dto_general) / 100);
+      filas.push({ id_ot: String(a.ot_ref || ''), id_linea: 'alb' + a.id + ':' + i, num_ot: a.ot_num || '', matricula: String(a.matricula || '').toUpperCase(), mes: dia.slice(0, 7), fecha: dia,
+        codigo: l.codigo_mo || '', descripcion: String(l.desc || '').slice(0, 200), tipo: 'MO', tipo_desc: 'Mano de obra (app)', horas: num(l.uds), importe: Math.round(imp * 100) / 100 });
+    });
+  }
+  await q(`DELETE FROM indicadores_vendidas v WHERE v.tenant_id=$1 AND v.id_linea LIKE 'alb%:%' AND NOT (v.id_linea = ANY($2))`, [t, filas.map(f => f.id_linea)]);
+  if (filas.length) await q(`INSERT INTO indicadores_vendidas(tenant_id,id_ot,id_linea,num_ot,matricula,mes,fecha,codigo,descripcion,tipo,tipo_desc,horas,importe)
+    SELECT $1, x.id_ot, x.id_linea, x.num_ot, x.matricula, x.mes, x.fecha::date, x.codigo, x.descripcion, x.tipo, x.tipo_desc, x.horas, x.importe
+    FROM jsonb_to_recordset($2::jsonb) AS x(id_ot text, id_linea text, num_ot text, matricula text, mes text, fecha text, codigo text, descripcion text, tipo text, tipo_desc text, horas numeric, importe numeric)
+    ON CONFLICT (tenant_id, id_ot, id_linea) DO UPDATE SET mes=EXCLUDED.mes, fecha=EXCLUDED.fecha, horas=EXCLUDED.horas, importe=EXCLUDED.importe, descripcion=EXCLUDED.descripcion, num_ot=EXCLUDED.num_ot`,
+    [t, JSON.stringify(filas)]);
+  return filas.length;
+}
+
 export async function calcular(tenant, { desde, hasta, usuario = null, tipo = '' }) {
+  await vendidasApp(tenant.id).catch(() => 0);
   const cfg = configDe(tenant), t = tenant.id;
   const mec = await mecanicos(tenant);
   let ids = mec.ids;
@@ -232,7 +263,7 @@ async function pdfMes(tenant, mes) {
   for (const m of r.mecanicos) {
     doc.fillColor('#000').text(`${m.nombre}: presencia ${H(m.presencia)} · fichado OT ${H(m.fichadasOT)} · no productivo ${H(m.noProductivo)} · vendidas ${H(m.vendidas)} · ocupación ${P(m.ocupacion)} · eficiencia ${P(m.eficiencia)} · `, { continued: true })
       .fillColor(COL[semaforo(cfg, m.productividad)]).text(`productividad ${P(m.productividad)}`);
-    const np = Object.entries(m.np).map(([k, v]) => (NO_PRODUCTIVO[k] || k) + ' ' + H(v)).join(' · ');
+    const np = Object.entries(m.np).map(([k, v]) => (npEtiquetas(tenant)[k] || k) + ' ' + H(v)).join(' · ');
     if (np) doc.fillColor('#555').text('   No productivo: ' + np);
   }
   doc.moveDown(0.6).fillColor('#000').fontSize(12).text('Facturación de mano de obra', { underline: true }).moveDown(0.3).fontSize(10);
@@ -253,6 +284,11 @@ const dec = v => v == null ? '' : String(Math.round(v * 100) / 100).replace('.',
 // ---------- Rutas ----------
 export function registrar(app) {
   const ver = { preHandler: requiere('indicadores.ver') }, conf = { preHandler: requiere('indicadores.config') };
+  // ausencias: también desde Plan → Carga («➕ Ausencia» en el detalle del día), quien gestiona la planificación
+  const confAus = { preHandler: async (req, reply) => { await requiere(null)(req, reply); if (reply.sent) return reply;
+    req.gestionAus = tiene(req.user.permisos, 'indicadores.config') || tiene(req.user.permisos, 'plan.ver');
+    // el mecánico apunta (y quita) solo las suyas, de hoy en adelante
+    if (!req.gestionAus && !tiene(req.user.permisos, 'plan.propio')) return reply.code(403).send({ ok: false, error: 'No tienes permiso para esto' }); } };
 
   app.get('/api/indicadores', ver, async req => {
     const p = periodo(req.query || {}), cfg = configDe(req.tenant);
@@ -267,7 +303,7 @@ export function registrar(app) {
     return { ok: true, periodo: p, ...r, anterior, mes: meses, tipos: tipos.map(x => ({ k: x.tipo, t: x.t || x.tipo })),
       config: { objetivo: cfg.objetivo, ambar: cfg.ambar, precioHora: cfg.precioHora, desvioPct: cfg.desvioPct, desvioH: cfg.desvioH, informe: cfg.informe, inicio: cfg.inicio },
       prueba: inicioPrueba(cfg, p.desde), vendidasDatos: { hasta: ultima.f, lineas: ultima.n }, mecanicosTodos: mec.posibles, puedeConfig: req.user && (await import('../../permisos.js')).tiene(req.user.permisos, 'indicadores.config'),
-      noProductivo: NO_PRODUCTIVO };
+      noProductivo: npEtiquetas(req.tenant) };
   });
 
   app.get('/api/indicadores/evolucion', ver, async req => ({ ok: true, objetivo: configDe(req.tenant).objetivo, meses: await evolucion(req.tenant, Math.min(24, Number((req.query || {}).meses) || 12)) }));
@@ -333,19 +369,32 @@ export function registrar(app) {
   });
 
   // Ausencias (vacaciones, bajas, permisos) por trabajador
-  app.get('/api/indicadores/ausencias', ver, async req => ({ ok: true, ausencias: await all(`SELECT a.id, a.user_id, u.nombre, a.desde::text, a.hasta::text, a.tipo, a.nota FROM indicadores_ausencias a JOIN users u ON u.id=a.user_id WHERE a.tenant_id=$1 AND a.hasta >= (now() - interval '400 days')::date ORDER BY a.desde DESC`, [req.tenant.id]) }));
-  app.post('/api/indicadores/ausencias', conf, async (req, reply) => {
+  app.get('/api/indicadores/ausencias', ver, async req => ({ ok: true, ausencias: await all(`SELECT a.id, a.user_id, u.nombre, a.desde::text, a.hasta::text, a.tipo, a.nota, to_char(a.hora_desde, 'HH24:MI') AS hora_desde, to_char(a.hora_hasta, 'HH24:MI') AS hora_hasta FROM indicadores_ausencias a JOIN users u ON u.id=a.user_id WHERE a.tenant_id=$1 AND a.hasta >= (now() - interval '400 days')::date ORDER BY a.desde DESC`, [req.tenant.id]) }));
+  app.post('/api/indicadores/ausencias', confAus, async (req, reply) => {
     const b = req.body || {};
     const u = await one('SELECT id, nombre FROM users WHERE id=$1 AND tenant_id=$2', [b.user_id, req.tenant.id]);
     if (!u) return reply.code(400).send({ ok: false, error: 'Elige el trabajador' });
+    if (!req.gestionAus && u.id !== req.user.id) return reply.code(403).send({ ok: false, error: 'Solo puedes apuntar tus propias ausencias' });
+    if (!req.gestionAus && b.tipo === 'vacaciones') return reply.code(400).send({ ok: false, error: 'Las vacaciones las apunta la oficina' });
+    if (!req.gestionAus && String(b.desde || '') < diaLocal(new Date())) return reply.code(400).send({ ok: false, error: 'Solo de hoy en adelante. Para días pasados, díselo a la oficina' });
     if (!DIA.test(b.desde || '') || !DIA.test(b.hasta || '') || b.hasta < b.desde) return reply.code(400).send({ ok: false, error: 'Fechas no válidas' });
     if (!['vacaciones', 'baja', 'permiso', 'otro'].includes(b.tipo)) return reply.code(400).send({ ok: false, error: 'Tipo no válido' });
-    const r = await one('INSERT INTO indicadores_ausencias(tenant_id,user_id,desde,hasta,tipo,nota,creado_por) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id', [req.tenant.id, u.id, b.desde, b.hasta, b.tipo, String(b.nota || '').slice(0, 200), req.user.id]);
-    await auditar(req.tenant.id, req.user.id, 'indicadores_ausencia', { quien: u.nombre, desde: b.desde, hasta: b.hasta, tipo: b.tipo });
+    // por horas (opcional): las dos o ninguna; solo ese tramo de cada día
+    const HM = /^([01]?\d|2[0-3]):[0-5]\d$/, hd = String(b.hora_desde || '').trim(), hh = String(b.hora_hasta || '').trim();
+    if ((hd || hh) && (!HM.test(hd) || !HM.test(hh) || hh.padStart(5, '0') <= hd.padStart(5, '0'))) return reply.code(400).send({ ok: false, error: 'Horas no válidas: pon la de inicio y la de fin (o ninguna para el día entero)' });
+    const r = await one('INSERT INTO indicadores_ausencias(tenant_id,user_id,desde,hasta,tipo,nota,creado_por,hora_desde,hora_hasta) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id', [req.tenant.id, u.id, b.desde, b.hasta, b.tipo, String(b.nota || '').slice(0, 200), req.user.id, hd || null, hh || null]);
+    await auditar(req.tenant.id, req.user.id, 'indicadores_ausencia', { quien: u.nombre, desde: b.desde, hasta: b.hasta, tipo: b.tipo, horas: hd ? hd + '-' + hh : null });
+    // la apunta el propio mecánico: aviso a la oficina (cuenta ya en la carga; si no procede, la quitan)
+    if (!req.gestionAus) {
+      const f = x => x.split('-').reverse().join('/');
+      const titulo = '🩺 ' + u.nombre + ' ha apuntado una ausencia', detalle = (b.desde === b.hasta ? 'El ' + f(b.desde) : 'Del ' + f(b.desde) + ' al ' + f(b.hasta)) + (hd ? ', de ' + hd + ' a ' + hh : ', todo el día') + ' · ' + ({ vacaciones: 'vacaciones', baja: 'baja', permiso: 'permiso', otro: 'imprevisto / otro' }[b.tipo] || b.tipo) + (b.nota ? ' · ' + String(b.nota).slice(0, 200) : '') + '.\nYa se descuenta de su tiempo en Plan → Carga. Si no procede, quítala en el detalle del día (bloque gris) o en KPIs → Ajustes.';
+      const av = await one(`INSERT INTO avisos(tenant_id,categoria,prioridad,titulo,detalle,origen,ref,acciones,estado) VALUES ($1,'sistema','normal',$2,$3,'Ausencias',$4,'[]','pendiente') RETURNING id`, [req.tenant.id, titulo, detalle, 'aus:' + r.id]);
+      notificar(req.tenant, { permiso: 'plan.ver' }, { titulo, cuerpo: detalle.split('\n')[0], url: '/#/avisos', tag: 'aviso-' + av.id }).catch(() => {});
+    }
     return { ok: true, id: r.id };
   });
-  app.delete('/api/indicadores/ausencias/:id', conf, async (req, reply) => {
-    const a = await one('DELETE FROM indicadores_ausencias WHERE id=$1 AND tenant_id=$2 RETURNING user_id, desde::text, hasta::text, tipo', [req.params.id, req.tenant.id]);
+  app.delete('/api/indicadores/ausencias/:id', confAus, async (req, reply) => {
+    const a = await one(`DELETE FROM indicadores_ausencias WHERE id=$1 AND tenant_id=$2 AND ($3 OR (user_id=$4 AND hasta >= $5::date)) RETURNING user_id, desde::text, hasta::text, tipo`, [req.params.id, req.tenant.id, !!req.gestionAus, req.user.id, diaLocal(new Date())]);
     if (!a) return reply.code(404).send({ ok: false, error: 'No existe' });
     await auditar(req.tenant.id, req.user.id, 'indicadores_ausencia_borrada', a);
     return { ok: true };

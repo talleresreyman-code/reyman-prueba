@@ -10,6 +10,9 @@ import { requiere, requiereApiKey, auditar } from '../../auth.js';
 import { tiene } from '../../permisos.js';
 import { config } from '../../config.js';
 import { dataset } from '../taller/routes.js';
+import { pendientesOneDrive, archivoOneDrive, copiadoOneDrive } from '../compras/facturas-foto.js';
+import { pendientesOneDriveAlb, archivoOneDriveAlb, copiadoOneDriveAlb } from '../compras/albaranes-foto.js';
+import { xmlPendientesOneDrive, xmlArchivo, xmlCopiado } from '../facturacion/emision.js';
 
 export const modulo = { id: 'biblioteca', titulo: 'Documentos', corto: 'Docs', icono: 'book', orden: 23, menu: true, permisos: null };
 
@@ -64,6 +67,7 @@ export async function contarPorOT(tenantId) {
 }
 
 // Si el archivo ya no está en el VPS (p. ej. se perdió el volumen) se trae la copia de OneDrive a través de n8n
+export async function leerDocumento(tenant, d) { return leer(tenant, d); }
 async function leer(tenant, d) {
   const b = await fsp.readFile(ruta(d.archivo)).catch(() => null);
   if (b) return b;
@@ -165,9 +169,13 @@ export function registrar(app) {
       const ext = path.extname(d.archivo);
       const base = limpio(d.titulo).slice(0, 90) + (d.marca ? ' - ' + limpio(d.marca).slice(0, 40) : '') + ' (' + d.id + ')';
       return { id: Number(d.id), version: 'biblioteca', ruta: CARPETA_OD + '/' + limpio((CATEGORIAS[d.categoria] || CATEGORIAS.otros).t) + '/' + base + ext };
-    }) };
+    }).concat(await pendientesOneDrive(req.tenant.id).catch(() => [])).concat(await xmlPendientesOneDrive(req.tenant.id).catch(() => [])).concat(await pendientesOneDriveAlb(req.tenant.id).catch(() => [])) };   // y las facturas de proveedor por foto (ids «fp<id>»)
   });
   app.get('/api/ingest/biblioteca/:id/archivo', { preHandler: requiereApiKey }, async (req, reply) => {
+    if (/^fp\d+$/.test(req.params.id)) return archivoOneDrive(req.tenant.id, Number(req.params.id.slice(2)), reply);
+    if (/^ap\d+$/.test(req.params.id)) return archivoOneDriveAlb(req.tenant.id, Number(req.params.id.slice(2)), reply);
+    if (/^fx\d+$/.test(req.params.id)) return xmlArchivo(req.tenant.id, Number(req.params.id.slice(2)), reply);
+    if (!/^\d+$/.test(req.params.id)) return reply.code(404).send({ ok: false, error: 'No existe' });
     const d = await one('SELECT * FROM biblioteca WHERE id=$1 AND tenant_id=$2 AND borrado_en IS NULL', [req.params.id, req.tenant.id]);
     if (!d) return reply.code(404).send({ ok: false, error: 'No existe' });
     const buf = await fsp.readFile(ruta(d.archivo)).catch(() => null);
@@ -176,6 +184,10 @@ export function registrar(app) {
   });
   app.post('/api/ingest/biblioteca/:id/copiado', { preHandler: requiereApiKey }, async (req, reply) => {
     const rutaOD = String((req.body || {}).ruta || '').slice(0, 400);
+    if (/^fp\d+$/.test(req.params.id)) return copiadoOneDrive(req.tenant.id, Number(req.params.id.slice(2)), rutaOD, reply);
+    if (/^ap\d+$/.test(req.params.id)) return copiadoOneDriveAlb(req.tenant.id, Number(req.params.id.slice(2)), rutaOD, reply);
+    if (/^fx\d+$/.test(req.params.id)) return xmlCopiado(req.tenant.id, Number(req.params.id.slice(2)), rutaOD, reply);
+    if (!/^\d+$/.test(req.params.id)) return reply.code(404).send({ ok: false, error: 'No existe' });
     if (!rutaOD.startsWith(CARPETA_OD + '/')) return reply.code(400).send({ ok: false, error: 'Ruta no válida' });
     const r = await one('UPDATE biblioteca SET copiado_en=now(), ruta_onedrive=$1 WHERE id=$2 AND tenant_id=$3 RETURNING id', [rutaOD, req.params.id, req.tenant.id]);
     if (!r) return reply.code(404).send({ ok: false, error: 'No existe' });

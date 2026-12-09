@@ -1,13 +1,15 @@
 // Economía del taller (solo dirección): resumen del mes, evolución, clientes, proveedores, personal y cobros/pagos.
 // Datos de GemiCar (economia_*.csv desde OFICINA2) + coste de personal que se mete en Ajustes.
-const VISTAS = [['resumen', 'Resumen'], ['evolucion', 'Evolución'], ['clientes', 'Clientes'], ['proveedores', 'Proveedores'], ['personal', 'Personal'], ['cobros', 'Cobros y pagos']];
+const VISTAS = [['resumen', 'Resumen'], ['evolucion', 'Evolución'], ['rentab', 'Rentabilidad OT'], ['dtos', 'Descuentos MO'], ['familias', 'M.O. por familia'], ['perdidos', 'Presupuestos'], ['clientes', 'Clientes'], ['proveedores', 'Proveedores'], ['personal', 'Personal'], ['cobros', 'Cobros y pagos']];
+const ANALISIS = ['rentab', 'dtos', 'familias', 'perdidos'];
 const TIPOS = { mecanico: '🔧 Mecánico', oficina: '🗂️ Oficina', otro: '• Otro' };
 const MESES = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
 
 export default {
   async mount(el, ctx) {
     const { api, toast, esc } = ctx;
-    const st = { vista: 'resumen', mes: '', d: null, aj: null, edit: null };
+    const st = { vista: 'resumen', mes: '', d: null, aj: null, edit: null, a: null, periodo: '12m', orden: 'venta', verTodas: false };
+    if (ctx.subruta === 'ajustes') st.vista = 'ajustes';
     // de-DE: mismos separadores que en España, pero agrupa también los miles de 4 cifras (2.700 €)
     const E = (v, dec = 0) => v == null ? '—' : (Number(v) || 0).toLocaleString('de-DE', { minimumFractionDigits: dec, maximumFractionDigits: dec }) + ' €';
     const E2 = v => E(v, 2);
@@ -26,6 +28,7 @@ export default {
       el.classList.add('cargando');
       try {
         if (st.vista === 'ajustes') { const r = await api('GET', '/api/economia/ajustes'); if (!r.ok) return fallo(r); st.aj = r; }
+        else if (ANALISIS.includes(st.vista)) { const r = await api('GET', '/api/economia/analisis?periodo=' + st.periodo + (st.mes ? '&mes=' + st.mes : '')); if (!r.ok) return fallo(r); st.a = r; st.mes = r.mes; }
         else { const r = await api('GET', '/api/economia' + (st.mes ? '?mes=' + st.mes : '')); if (!r.ok) return fallo(r); st.d = r; st.mes = r.mes; }
         pintar();
       } finally { el.classList.remove('cargando'); }
@@ -34,7 +37,11 @@ export default {
 
     function cabecera() {
       let h = '<div class="seg ind-seg">' + VISTAS.map(([k, t]) => '<button data-v="' + k + '" class="' + (st.vista === k ? 'on' : '') + '">' + t + '</button>').join('') + '<button data-v="ajustes" class="' + (st.vista === 'ajustes' ? 'on' : '') + '">⚙️</button></div>';
-      if (st.vista !== 'ajustes' && st.vista !== 'evolucion' && st.vista !== 'cobros' && st.d) {
+      if (ANALISIS.includes(st.vista) && st.a) {
+        const ms = st.a.meses.slice().reverse();
+        h += '<div class="ind-fil"><select data-mes="1">' + ms.map(m => '<option value="' + m + '"' + (m === st.mes ? ' selected' : '') + '>' + (st.periodo === '12m' ? '12 meses hasta ' : '') + nomMes(m) + '</option>').join('') + '</select>' +
+          '<div class="seg eco-per"><button data-per="12m" class="' + (st.periodo === '12m' ? 'on' : '') + '">12 meses</button><button data-per="mes" class="' + (st.periodo === 'mes' ? 'on' : '') + '">Solo el mes</button></div></div>';
+      } else if (st.vista !== 'ajustes' && st.vista !== 'evolucion' && st.vista !== 'cobros' && st.d) {
         const ms = st.d.meses.map(m => m.mes).reverse();
         h += '<div class="ind-fil"><select data-mes="1">' + ms.map(m => '<option value="' + m + '"' + (m === st.mes ? ' selected' : '') + '>' + nomMes(m) + (m === st.d.enCurso ? ' (en curso)' : '') + '</option>').join('') + '</select></div>';
       }
@@ -163,6 +170,94 @@ export default {
       h += '<div class="ind-tabla"><table><tr><th>Proveedor</th><th>Factura</th><th>Vence</th><th>Importe</th></tr>' + p.lista.slice(0, 60).map(r => '<tr><td>' + esc(r.proveedor) + '</td><td>' + esc(r.factura) + '</td><td>' + esc(String(r.vence || '').split('-').reverse().join('/')) + '</td><td><b>' + E2(r.importe) + '</b></td></tr>').join('') + '</table></div>';
       return h;
     }
+    const fD = f => String(f || '').split('-').reverse().join('/');
+    const periodoTxt = () => st.a.periodo === '12m' ? 'de ' + nomMes(st.a.desde) + ' a ' + nomMes(st.a.mes) : nomMes(st.a.mes);
+    const sinAnalisis = '<div class="vacio"><b>📊</b>Todavía no han llegado las líneas de albarán y de presupuesto de GemiCar.<br>Se envían desde OFICINA2 con la economía, de lunes a viernes a las 16:35.</div>';
+    const colorPct = (v, ok, mal) => v == null ? '' : ' style="color:' + (v >= ok ? 'var(--verde)' : v < mal ? 'var(--rojo)' : 'var(--ambar)') + '"';
+    function pRentab() {
+      const a = st.a; if (!a.hayDatos) return sinAnalisis;
+      const r = a.rentabilidad;
+      let h = '<div class="ind-kpis eco-kpis">' +
+        '<div class="ind-kpi"><i>🧾</i><small>OT con albarán · ' + periodoTxt() + '</small><b>' + r.ots.toLocaleString('es-ES') + '</b><em>ticket medio ' + E(r.ticket) + '</em></div>' +
+        '<div class="ind-kpi"><i>🔧</i><small>Mano de obra</small><b>' + E(r.mo) + '</b><em>' + H(r.horas) + ' · ' + E2(r.precioHora) + '/h</em></div>' +
+        '<div class="ind-kpi"><i>💶</i><small>M.O. + margen de recambio</small><b>' + E(r.contribucion) + '</b><em>' + P(r.contribucionPct) + ' de lo vendido · margen recambio ' + P(r.margenRecPct) + '</em></div></div>';
+      if (r.peores.length) h += '<div class="asis-cab"><h3>OT que menos dejan</h3></div><div class="ind-tabla"><table><tr><th>OT</th><th>Fecha</th><th>Coche</th><th>Cliente</th><th>Venta</th><th>€/h</th><th>Margen rec.</th><th>Deja</th></tr>' +
+        r.peores.map(o => '<tr><td><b>' + esc(o.ot) + '</b></td><td>' + fD(o.fecha) + '</td><td>' + esc(o.matricula) + ' <small>' + esc(o.marca) + '</small></td><td>' + esc(o.cliente) + '</td><td>' + E(o.venta) + '</td><td>' + E2(o.precioHora) + '</td><td' + colorPct(o.margenRecPct, 35, 15) + '>' + P(o.margenRecPct) + '</td><td' + colorPct(o.contribucionPct, 50, 25) + '><b>' + E(o.contribucion) + '</b> <small>' + P(o.contribucionPct) + '</small></td></tr>').join('') + '</table></div>';
+      if (r.bajoCoste.n) h += '<div class="asis-cab"><h3>Recambio vendido por debajo del coste</h3></div><div class="lista"><div class="vbloque"><small>' + r.bajoCoste.n + ' líneas · ' + E(r.bajoCoste.perdida) + ' por debajo del coste. Revisa el PVP de la ficha del artículo en GemiCar.</small></div></div>' +
+        '<div class="ind-tabla"><table><tr><th>Fecha</th><th>OT</th><th>Artículo</th><th>Uds</th><th>Venta</th><th>Coste</th><th>Pierde</th></tr>' +
+        r.bajoCoste.lista.map(x => '<tr><td>' + fD(x.fecha) + '</td><td>' + esc(x.ot) + '</td><td>' + esc(x.desc) + ' <small>' + esc(x.codigo) + '</small></td><td>' + x.uds.toLocaleString('es-ES') + '</td><td>' + E2(x.venta) + '</td><td>' + E2(x.coste) + '</td><td style="color:var(--rojo)"><b>' + E2(x.perdida) + '</b></td></tr>').join('') + '</table></div>';
+      const ORD = { venta: ['Más venta', (x, y) => y.venta - x.venta], contrib: ['Lo que menos deja', (x, y) => x.contribucionPct - y.contribucionPct], hora: ['€/hora más bajo', (x, y) => (x.precioHora == null ? 1e9 : x.precioHora) - (y.precioHora == null ? 1e9 : y.precioHora)], dto: ['Más descuento en M.O.', (x, y) => y.dtoMO - x.dtoMO], fecha: ['Más recientes', (x, y) => y.fecha.localeCompare(x.fecha)] };
+      const filas = r.lista.slice().sort(ORD[st.orden][1]);
+      const ver = st.verTodas ? filas : filas.slice(0, 40);
+      h += '<div class="asis-cab"><h3>Todas las OT</h3><select data-orden="1">' + Object.entries(ORD).map(([k, [t]]) => '<option value="' + k + '"' + (k === st.orden ? ' selected' : '') + '>' + t + '</option>').join('') + '</select></div>' +
+        '<div class="ind-tabla"><table><tr><th>OT</th><th>Fecha</th><th>Coche</th><th>Cliente</th><th>Venta</th><th>M.O.</th><th>€/h</th><th>Recambio</th><th>Margen rec.</th><th>Dto. M.O.</th><th>Deja</th></tr>' +
+        ver.map(o => '<tr><td><b>' + esc(o.ot) + '</b></td><td>' + fD(o.fecha) + '</td><td>' + esc(o.matricula) + ' <small>' + esc(o.marca) + '</small></td><td>' + esc(o.cliente) + '</td><td>' + E(o.venta) + '</td><td>' + E(o.mo) + ' <small>' + H(o.horas) + '</small></td><td>' + E2(o.precioHora) + '</td><td>' + E(o.rec) + (o.sinCoste ? ' <small title="Líneas sin precio de coste en GemiCar">⚠️' + o.sinCoste + '</small>' : '') + '</td><td' + colorPct(o.margenRecPct, 35, 15) + '>' + P(o.margenRecPct) + '</td><td>' + (o.dtoMO ? E(o.dtoMO) : '—') + '</td><td' + colorPct(o.contribucionPct, 50, 25) + '><b>' + E(o.contribucion) + '</b></td></tr>').join('') + '</table></div>' +
+        (filas.length > 40 ? '<button class="bt sec" data-todas="1" style="width:100%">' + (st.verTodas ? 'Ver menos' : 'Ver las ' + filas.length + (r.ots > filas.length ? ' de más venta' : '') ) + '</button>' : '');
+      h += '<div class="ay-pie">«Deja» = mano de obra + (recambio − coste). Sin descontar el personal ni los gastos del taller. El margen de recambio solo cuenta las líneas con precio de coste en GemiCar' + (r.lineasSinCoste ? ' (' + r.lineasSinCoste + ' líneas sin coste, marcadas con ⚠️)' : '') + '.</div>';
+      return h;
+    }
+    function pDtos() {
+      const a = st.a; if (!a.hayDatos) return sinAnalisis;
+      const d = a.descuentos;
+      let h = '<div class="ind-kpis eco-kpis">' +
+        '<div class="ind-kpi"><i>🔧</i><small>Precio real de la hora · ' + periodoTxt() + '</small><b>' + E2(d.precioHora) + '</b><em>' + H(d.horas) + ' vendidas' + (d.tarifa ? ' · tarifa ' + E2(d.tarifa) : '') + '</em></div>' +
+        '<div class="ind-kpi"><i>✂️</i><small>Descuento por encima del ' + d.politica + ' %</small><b style="color:' + (d.exceso ? 'var(--rojo)' : 'inherit') + '">' + E(d.exceso) + '</b><em>' + d.lineas + ' líneas de mano de obra</em></div>' +
+        '<div class="ind-kpi"><i>🎁</i><small>M.O. regalada (100 %)</small><b>' + E(d.regalado) + '</b><em>' + H(d.horasRegaladas) + ' · montajes, pre-ITV, garantías…</em></div></div>';
+      h += '<div class="lista"><div class="vbloque"><small>Todo lo descontado en mano de obra: <b>' + E(d.descontado) + '</b>. Aquí se cuenta como «por encima» solo lo que pasa del ' + d.politica + ' % (una hora de ' + E2(d.tarifa || 56.5) + ' al 30 % suma ' + E2((d.tarifa || 56.5) * 0.2) + '). El 100 % va aparte.</small></div></div>';
+      if (d.tramos.length) {
+        const max = Math.max(...d.tramos.map(x => x.exceso), 1);
+        h += '<div class="asis-cab"><h3>Por porcentaje de descuento</h3></div><div class="lista"><div class="vbloque"><div class="ind-rank">' + d.tramos.map(x => '<div class="ind-rank-f eco-rank"><span>' + esc(x.tramo) + ' <small>' + x.lineas + ' lín. · ' + H(x.horas) + '</small></span><div class="ind-rank-b"><i style="width:' + x.exceso / max * 100 + '%;background:var(--ambar)"></i></div><b>' + E(x.exceso) + '</b></div>').join('') + '</div></div></div>';
+      }
+      if (d.clientes.length) {
+        const max = d.clientes[0].exceso || 1;
+        h += '<div class="asis-cab"><h3>Clientes con más descuento</h3></div><div class="lista"><div class="vbloque"><div class="ind-rank">' + d.clientes.map(c => '<div class="ind-rank-f eco-rank"><span title="' + esc(c.nombre) + '">' + esc(c.nombre) + ' <small>' + c.lineas + ' lín. · casi siempre ' + c.dto.toLocaleString('es-ES') + ' %</small></span><div class="ind-rank-b"><i style="width:' + c.exceso / max * 100 + '%;background:var(--azul)"></i></div><b>' + E(c.exceso) + '</b></div>').join('') + '</div></div></div>';
+      }
+      if (d.lista.length) h += '<div class="asis-cab"><h3>Líneas con más del ' + d.politica + ' %</h3></div><div class="ind-tabla"><table><tr><th>Fecha</th><th>OT</th><th>Coche</th><th>Cliente</th><th>Trabajo</th><th>Horas</th><th>Dto.</th><th>Por encima</th></tr>' +
+        d.lista.map(x => '<tr><td>' + fD(x.fecha) + '</td><td>' + esc(x.ot) + '</td><td>' + esc(x.matricula) + ' <small>' + esc(x.marca) + '</small></td><td>' + esc(x.cliente) + '</td><td>' + esc(x.desc) + '</td><td>' + H(x.horas) + '</td><td><b>' + x.dto.toLocaleString('es-ES') + ' %</b></td><td>' + E2(x.exceso) + '</td></tr>').join('') + '</table></div>';
+      else h += '<div class="vacio"><b>👍</b>Ningún descuento de mano de obra por encima del ' + d.politica + ' % en este periodo.</div>';
+      return h;
+    }
+    // Mano de obra por familia (catálogo de trabajos): sustituye al reparto por códigos MO00x
+    function pFamilias() {
+      const a = st.a; if (!a.hayDatos) return sinAnalisis;
+      const f = a.familias; if (!f || !f.lineas) return '<div class="vacio"><b>🔧</b>No hay líneas de mano de obra en este periodo.</div>';
+      const max = Math.max(1, ...f.lista.map(x => x.base));
+      let h = '<div class="ind-kpis eco-kpis"><div class="ind-kpi"><i>🔧</i><small>Mano de obra · ' + periodoTxt() + '</small><b>' + E(f.base) + '</b><em>' + f.lineas.toLocaleString('es-ES') + ' líneas</em></div>' +
+        '<div class="ind-kpi"><i>🗂️</i><small>Clasificadas por la descripción</small><b>' + f.reclasificadas.toLocaleString('es-ES') + '</b><em>líneas con el código antiguo (MO00, MC…)</em></div></div>';
+      h += '<div class="asis-cab"><h3>Por familia</h3></div><div class="lista"><div class="vbloque"><div class="ind-rank">' + f.lista.map(x => '<div class="ind-rank-f eco-rank"><span>' + esc(x.icono + ' ' + x.nombre) + ' <small>' + H(x.horas) + ' · ' + E2(x.precioHora) + '/h · ' + P(x.pct) + '</small></span><div class="ind-rank-b"><i style="width:' + x.base / max * 100 + '%;background:' + (x.id ? 'var(--azul)' : 'var(--ambar)') + '"></i></div><b>' + E(x.base) + '</b></div>').join('') + '</div></div></div>';
+      h += '<div class="ind-tabla"><table><tr><th>Familia</th><th>Código MO</th><th>Líneas</th><th>Horas</th><th>Venta</th><th>€/h</th><th>Dto. medio</th><th>Peso</th></tr>' +
+        f.lista.map(x => '<tr><td><b>' + esc(x.icono + ' ' + x.nombre) + '</b></td><td>' + esc(x.codigoMO || '—') + '</td><td>' + x.lineas + '</td><td>' + H(x.horas) + '</td><td>' + E(x.base) + '</td><td>' + E2(x.precioHora) + '</td><td>' + P(x.dtoPct) + '</td><td>' + P(x.pct) + '</td></tr>').join('') + '</table></div>';
+      const ids = f.lista.map(x => x.id);
+      if (f.meses.length > 1) h += '<div class="asis-cab"><h3>Mes a mes (12 meses)</h3></div><div class="ind-tabla"><table><tr><th>Mes</th>' + f.lista.map(x => '<th>' + esc(x.icono) + ' <small>' + esc(x.nombre) + '</small></th>').join('') + '</tr>' +
+        f.meses.map(m => '<tr><td>' + nomMes(m.mes) + '</td>' + ids.map(id => { const v = m.fam[id]; return '<td>' + (v ? E(v.base) + ' <small>' + H(v.horas) + '</small>' : '—') + '</td>'; }).join('') + '</tr>').join('') + '</table></div>';
+      if (f.sinFamilia.length) h += '<div class="asis-cab"><h3>Sin familia: añade sus palabras en Catálogo → Familias</h3></div><div class="ind-tabla"><table><tr><th>Descripción</th><th>Líneas</th><th>Venta</th></tr>' +
+        f.sinFamilia.map(z => '<tr><td>' + esc(z.desc) + '</td><td>' + z.lineas + '</td><td>' + E(z.base) + '</td></tr>').join('') + '</table></div>';
+      h += '<div class="ay-pie">Cada línea de mano de obra de los albaranes de GemiCar va a la familia de su código (MO001 Mecánica, MO003 Diagnosis…). Las del código genérico antiguo se reparten por la descripción con las palabras de cada familia (Catálogo → Familias). Mientras convivan, la cifra total es la de lo facturado en GemiCar.</div>';
+      return h;
+    }
+    function pPerdidos() {
+      const a = st.a; if (!a.hayPresupuestos) return sinAnalisis;
+      const p = a.presupuestos;
+      let h = '<div class="ind-kpis eco-kpis">' +
+        '<div class="ind-kpi"><i>📋</i><small>Presupuestos · ' + periodoTxt() + '</small><b>' + p.n.toLocaleString('es-ES') + '</b><em>' + P(p.aceptacion) + ' acaban en trabajo' + (p.pendientes ? ' · ' + p.pendientes + ' aún pendientes' : '') + '</em></div>' +
+        '<div class="ind-kpi"><i>❌</i><small>Perdidos</small><b style="color:var(--rojo)">' + E(p.basePerdida) + '</b><em>' + p.perdidos + ' presupuestos</em></div>' +
+        '<div class="ind-kpi"><i>🧩</i><small>Líneas aceptadas que no se hicieron</small><b>' + E(p.parciales.base) + '</b><em>' + p.parciales.lineas + ' líneas · se pueden recordar</em></div></div>';
+      h += '<div class="asis-cab"><h3>Por importe</h3></div><div class="ind-tabla"><table><tr><th>Importe</th><th>Presupuestos</th><th>Aceptación</th><th>Perdidos</th><th>Importe perdido</th></tr>' +
+        p.tramos.filter(x => x.n).map(x => '<tr><td>' + x.tramo + '</td><td>' + x.n + '</td><td' + colorPct(x.aceptacion, 88, 75) + '><b>' + P(x.aceptacion) + '</b></td><td>' + x.perdidos + '</td><td>' + E(x.basePerdida) + '</td></tr>').join('') + '</table></div>';
+      if (p.marcas.length) h += '<div class="asis-cab"><h3>Por marca</h3></div><div class="ind-tabla"><table><tr><th>Marca</th><th>Presupuestos</th><th>Aceptación</th><th>Perdido</th></tr>' +
+        p.marcas.map(m => '<tr><td>' + esc(m.marca) + '</td><td>' + m.n + '</td><td' + colorPct(m.aceptacion, 88, 75) + '>' + P(m.aceptacion) + '</td><td>' + E(m.basePerdida) + '</td></tr>').join('') + '</table></div>';
+      if (p.lista.length) h += '<div class="asis-cab"><h3>Presupuestos perdidos</h3></div><div class="ind-tabla"><table><tr><th>Fecha</th><th>PRE</th><th>Coche</th><th>Cliente</th><th>Trabajos principales</th><th>Situación de la OT</th><th>Importe</th></tr>' +
+        p.lista.map(x => '<tr><td>' + fD(x.fecha) + '</td><td>' + esc(x.num) + (x.ot ? ' <small>OT ' + esc(x.ot) + '</small>' : '') + '</td><td>' + esc(x.matricula) + ' <small>' + esc(x.vehiculo) + '</small></td><td>' + esc(x.cliente) + '</td><td><small>' + x.trabajos.map(esc).join('<br>') + '</small></td><td><small>' + esc(x.situacion) + '</small></td><td><b>' + E(x.base) + '</b></td></tr>').join('') + '</table></div>';
+      if (p.parciales.lineas) {
+        const max = p.parciales.cats[0].base || 1;
+        h += '<div class="asis-cab"><h3>Aceptados a medias: lo que no se hizo</h3></div><div class="lista"><div class="vbloque"><div class="ind-rank">' + p.parciales.cats.map(c => '<div class="ind-rank-f eco-rank"><span>' + esc(c.cat) + ' <small>' + c.lineas + ' lín.</small></span><div class="ind-rank-b"><i style="width:' + c.base / max * 100 + '%;background:var(--azul)"></i></div><b>' + E(c.base) + '</b></div>').join('') + '</div></div></div>' +
+          '<div class="ind-tabla"><table><tr><th>Fecha</th><th>PRE</th><th>Coche</th><th>Cliente</th><th>Línea no hecha</th><th>Importe</th></tr>' +
+          p.parciales.lista.slice(0, st.verTodas ? 100 : 30).map(x => '<tr><td>' + fD(x.fecha) + '</td><td>' + esc(x.num) + '</td><td>' + esc(x.matricula) + ' <small>' + esc(x.vehiculo) + '</small></td><td>' + esc(x.cliente) + '</td><td>' + esc(x.desc) + ' <small>' + esc(x.cat) + '</small></td><td>' + E(x.base) + '</td></tr>').join('') + '</table></div>' +
+          (p.parciales.lista.length > 30 ? '<button class="bt sec" data-todas="1" style="width:100%">' + (st.verTodas ? 'Ver menos' : 'Ver más') + '</button>' : '');
+      }
+      h += '<div class="ay-pie">Aceptado = el presupuesto o su OT tiene albarán (el «Aceptado» de GemiCar no se marca siempre). Los de menos de ' + p.diasPendiente + ' días o con la OT abierta cuentan como pendientes, no como perdidos. Una línea cuenta como hecha si pasó al albarán o si el mismo artículo aparece en un albarán de la OT.</div>';
+      return h;
+    }
     function pAjustes() {
       const a = st.aj, e = st.edit || {};
       const usOpts = sel => '<option value="">— Sin usuario —</option>' + a.usuarios.map(u => '<option value="' + u.id + '"' + (Number(sel) === u.id ? ' selected' : '') + '>' + esc(u.nombre) + '</option>').join('');
@@ -185,15 +280,19 @@ export default {
 
     function pintar() {
       let h = cabecera();
-      if (st.vista !== 'ajustes' && st.d && !st.d.hayDatos) h += '<div class="vacio"><b>💶</b>Todavía no han llegado los datos de GemiCar.<br>Se envían desde OFICINA2 de lunes a viernes a las 16:35.</div>';
+      if (ANALISIS.includes(st.vista)) h += ({ rentab: pRentab, dtos: pDtos, familias: pFamilias, perdidos: pPerdidos })[st.vista]();
+      else if (st.vista !== 'ajustes' && st.d && !st.d.hayDatos) h += '<div class="vacio"><b>💶</b>Todavía no han llegado los datos de GemiCar.<br>Se envían desde OFICINA2 de lunes a viernes a las 16:35.</div>';
       else h += ({ resumen: pResumen, evolucion: pEvolucion, clientes: pClientes, proveedores: pProveedores, personal: pPersonal, cobros: pCobros, ajustes: pAjustes })[st.vista]();
-      if (st.vista !== 'ajustes' && st.d && st.d.actualizado) h += '<div class="ay-pie">Datos de GemiCar del ' + new Date(st.d.actualizado).toLocaleString('es-ES', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) + '. Solo lo ves tú.</div>';
+      if (ANALISIS.includes(st.vista) && st.a && st.a.actualizado) h += '<div class="ay-pie">Datos de GemiCar del ' + new Date(st.a.actualizado).toLocaleString('es-ES', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) + '. Solo lo ves tú.</div>';
+      else if (st.vista !== 'ajustes' && st.d && st.d.actualizado) h += '<div class="ay-pie">Datos de GemiCar del ' + new Date(st.d.actualizado).toLocaleString('es-ES', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) + '. Solo lo ves tú.</div>';
       el.innerHTML = h;
     }
 
     const onClick = async e => {
-      const t = e.target.closest('[data-v],[data-pe],[data-pq],[data-pguardar],[data-pcancel]'); if (!t) return;
-      if (t.dataset.v) { st.vista = t.dataset.v; st.edit = null; return cargar(); }
+      const t = e.target.closest('[data-v],[data-pe],[data-pq],[data-pguardar],[data-pcancel],[data-per],[data-todas]'); if (!t) return;
+      if (t.dataset.v) { st.vista = t.dataset.v; st.edit = null; st.verTodas = false; return cargar(); }
+      if (t.dataset.per) { st.periodo = t.dataset.per; return cargar(); }
+      if (t.dataset.todas) { st.verTodas = !st.verTodas; return pintar(); }
       if (t.dataset.pe) { st.edit = st.aj.personal.find(p => p.id === Number(t.dataset.pe)); pintar(); el.querySelector('#ecN').focus(); return; }
       if (t.dataset.pcancel) { st.edit = null; return pintar(); }
       if (t.dataset.pq) { const p = st.aj.personal.find(x => x.id === Number(t.dataset.pq)); if (!confirm('¿Quitar a ' + p.nombre + '? Si ya no trabaja aquí es mejor poner «Hasta» para que los meses anteriores sigan contando.')) return; const r = await api('DELETE', '/api/economia/personal/' + p.id); toast(r.ok ? 'Quitado' : r.error || 'No se pudo'); return cargar(); }
@@ -207,6 +306,7 @@ export default {
     const onChange = async e => {
       const t = e.target;
       if (t.dataset.mes) { st.mes = t.value; return cargar(); }
+      if (t.dataset.orden) { st.orden = t.value; return pintar(); }
       if (t.dataset.acc) {
         const ids = [...el.querySelectorAll('[data-acc]')].filter(x => x.checked).map(x => Number(x.dataset.acc));
         const r = await api('POST', '/api/economia/config', { usuarios: ids });

@@ -1,6 +1,7 @@
 // Módulo Jornada: registro de jornada. Pestañas según el rol:
-// Mi registro (trabajador) · Hoy y Corregir (oficina) · Informes · Horarios · Inspección · Configuración (administración)
+// Mi registro (trabajador) · Hoy y Corregir (oficina) · Informes · Puntualidad · Horarios · Inspección · Configuración (administración)
 import { cargarJornada, tarjetaJornada, marcarJornada } from '../jornada-ficha.js';
+import { crearVistaPuntualidad } from '../jornada-puntualidad.js';
 
 const hm = d => d ? new Date(d).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' }) : '—';
 const hhmm = m => { const v = Math.round(m || 0), s = v < 0 ? '−' : ''; const a = Math.abs(v); return s + Math.floor(a / 60) + ':' + ('0' + (a % 60)).slice(-2); };
@@ -21,6 +22,7 @@ export default {
       P('jornada.ver_todos') && ['hoy', 'Hoy'],
       P('jornada.corregir') && ['corregir', 'Corregir'],
       P('jornada.ver_todos') && ['informes', 'Informes'],
+      P('jornada.ver_todos') && ['puntualidad', 'Puntualidad'],
       P('jornada.config') && ['horarios', 'Horarios'],
       P('jornada.config') && ['extras', 'Horas extra'],
       P('jornada.inspeccion') && ['inspeccion', 'Inspección'],
@@ -28,6 +30,7 @@ export default {
     ].filter(Boolean);
     const st = { vista: pestanas[0][0], desde: iniMes(), hasta: hoyL(), abiertos: {}, user: null, dia: hoyL(), d: {}, ocupado: false, edit: null };
     if (P('jornada.ver_todos') && !P('jornada.fichar')) st.vista = 'hoy';
+    if (pestanas.some(p => p[0] === ctx.subruta)) st.vista = ctx.subruta;
 
     const cab = () => '<div class="chips">' + pestanas.map(([k, t]) => '<button class="chip' + (st.vista === k ? ' on' : '') + '" data-vista="' + k + '">' + t + '</button>').join('') + '</div>';
     const rangoHtml = (extra) => '<div class="rango"><label>Desde<input type="date" id="jDesde" value="' + st.desde + '"></label><label>Hasta<input type="date" id="jHasta" value="' + st.hasta + '"></label><button class="bt pri" data-aplicar="1">Ver</button>' + (extra || '') + '</div>';
@@ -60,7 +63,7 @@ export default {
           else h += '<div style="margin-top:4px"><span class="etq">Pendiente de respuesta del trabajador</span></div>';
           h += '</div>';
         }
-        if (conConformidad) h += '<div style="margin-top:8px"><button class="lnk" data-solicitar="' + d.dia + '">Pedir una corrección de este día</button></div>';
+        if (conConformidad) h += '<div style="margin-top:8px">' + (P('jornada.corregir') && ctx.yo ? '<button class="bt sec" data-editar="' + ctx.yo.id + '" data-fecha="' + d.dia + '">✏️ Corregir este día</button>' : '<button class="lnk" data-solicitar="' + d.dia + '">Pedir una corrección de este día</button>') + '</div>';
         h += '</div>';
       }
       return h + '</div>';
@@ -110,7 +113,9 @@ export default {
       st.d.dia = st.user ? await api('GET', '/api/jornada/dia?user=' + st.user + '&fecha=' + st.dia) : null;
     }
     function pintarCorregir() {
-      const ts = (st.d.hoy && st.d.hoy.trabajadores) || [];
+      const ts = ((st.d.hoy && st.d.hoy.trabajadores) || []).slice();
+      // Quien corrige también puede corregir su propio registro aunque no salga en la lista
+      if (ctx.yo && !ts.some(t => t.id === ctx.yo.id)) ts.push({ id: ctx.yo.id, nombre: ctx.yo.nombre + ' (yo)' });
       let h = '<div class="rango"><label>Trabajador<select id="jUser">' + ts.map(t => '<option value="' + t.id + '"' + (t.id === st.user ? ' selected' : '') + '>' + esc(t.nombre) + '</option>').join('') + '</select></label><label>Día<input type="date" id="jDia" value="' + st.dia + '"></label><button class="bt pri" data-verdia="1">Ver</button></div>';
       const r = st.d.dia;
       if (!r) return h + '<div class="vacio">Elige trabajador y día.</div>';
@@ -207,7 +212,7 @@ export default {
 
     // ---------- Horas extra (administración) ----------
     const mesDe = (m, n) => { const d = new Date(m + '-15T12:00:00'); d.setMonth(d.getMonth() + n); return d.toISOString().slice(0, 7); };
-    const eur = n => n == null ? '—' : n.toFixed(2).replace('.', ',') + ' €';
+    const eur = n => n == null ? '—' : n.toLocaleString('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' €';
     async function cargarExtras() { st.d.ex = await api('GET', '/api/jornada/extras?mes=' + (st.mesEx || hoyL().slice(0, 7))); }
     function pintarExtras() {
       const r = st.d.ex;
@@ -289,6 +294,8 @@ export default {
 
     // ---------- Pintar y cargar ----------
     const VISTAS = { mio: [cargarMio, pintarMio], hoy: [cargarHoy, pintarHoy], corregir: [cargarCorregir, pintarCorregir], informes: [cargarInformes, pintarInformes], horarios: [cargarHorarios, pintarHorarios], extras: [cargarExtras, pintarExtras], inspeccion: [cargarInspeccion, pintarInspeccion], config: [cargarConfig, pintarConfig] };
+    const vp = crearVistaPuntualidad({ api, toast, esc, st, el, rango: rangoHtml, recargar: soloPintar => soloPintar ? pintar() : ocupado(cargar) });
+    VISTAS.puntualidad = [vp.cargar, vp.pintar];
     function pintar() { el.innerHTML = cab() + VISTAS[st.vista][1](); }
     async function cargar() { await VISTAS[st.vista][0](); pintar(); }
     async function ocupado(fn) { if (st.ocupado) return; st.ocupado = true; el.classList.add('cargando'); try { await fn(); } finally { st.ocupado = false; el.classList.remove('cargando'); } }
@@ -297,7 +304,8 @@ export default {
 
     const onClick = async e => {
       let t;
-      if ((t = e.target.closest('[data-vista]'))) { st.vista = t.dataset.vista; st.edit = null; st.codigo = null; st.term = null; return ocupado(cargar); }
+      if (st.vista === 'puntualidad' && !e.target.closest('[data-vista],[data-aplicar]') && await vp.onClick(e)) return;
+      if ((t = e.target.closest('[data-vista]'))) { st.vista = t.dataset.vista; st.edit = null; st.codigo = null; st.term = null; st.puCfg = false; return ocupado(cargar); }
       if ((t = e.target.closest('[data-jor]'))) return ocupado(async () => { await marcarJornada(api, t.dataset.jor, st.d.j, toast); await cargar(); });
       if ((t = e.target.closest('[data-aplicar]'))) { const a = el.querySelector('#jDesde').value, b = el.querySelector('#jHasta').value; if (a && b) { st.desde = a <= b ? a : b; st.hasta = a <= b ? b : a; } const u = el.querySelector('#jUserInf'); if (u) st.userInf = Number(u.value) || null; return ocupado(cargar); }
       if ((t = e.target.closest('[data-abrir]'))) { const k = t.dataset.abrir; st.abiertos[k] = !st.abiertos[k]; return pintar(); }
@@ -324,7 +332,7 @@ export default {
         if (!body.motivo) return toast('Escribe la explicación');
         if (st.edit.accion !== 'anulacion') { if (!v('hora')) return toast('Pon la hora'); body.ts = aHoraISO(st.dia, v('hora')); body.tipo = st.edit.accion === 'alta' ? v('tipo') : st.edit.tipo; }
         if (st.edit.accion === 'anulacion' && !confirm('¿Anular este fichaje? Seguirá guardado como anulado.')) return;
-        return ocupado(async () => { const r = await api('POST', '/api/jornada/corregir', body); toast(r.ok ? 'Corrección guardada. El trabajador recibirá un aviso.' : r.error); if (r.ok) { st.edit = null; st.d.hoy = null; await cargar(); } });
+        return ocupado(async () => { const r = await api('POST', '/api/jornada/corregir', body); toast(r.ok ? (r.propia ? 'Corrección guardada en tu registro.' : 'Corrección guardada. El trabajador recibirá un aviso.') : r.error); if (r.ok) { st.edit = null; st.d.hoy = null; await cargar(); } });
       }
       if ((t = e.target.closest('[data-revisada]'))) { const nota = prompt('Nota de revisión (obligatoria)'); if (!nota) return; return ocupado(async () => { const r = await api('POST', '/api/jornada/incidencias/' + t.dataset.revisada + '/resolver', { nota }); toast(r.ok ? 'Marcada como revisada' : r.error); await cargar(); }); }
       if ((t = e.target.closest('[data-atendida]'))) return ocupado(async () => { const r = await api('POST', '/api/jornada/solicitudes/' + t.dataset.atendida + '/atender'); toast(r.ok ? 'Petición atendida' : r.error); await cargar(); });
@@ -363,6 +371,7 @@ export default {
       if ((t = e.target.closest('[data-revocar]'))) { if (!confirm('¿Revocar este acceso? El inspector dejará de poder entrar.')) return; return ocupado(async () => { await api('POST', '/api/jornada/inspectores/' + t.dataset.revocar + '/revocar'); toast('Acceso revocado'); await cargar(); }); }
       if ((t = e.target.closest('[data-miubic]'))) {
         if (!navigator.geolocation) return toast('Este dispositivo no da la ubicación');
+        if (window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform() && !/ReymanApp\/ubicacion/.test(navigator.userAgent || '')) return toast('Hazlo desde el navegador: esta versión de la app «Reyman» aún no puede pedir la ubicación');
         navigator.geolocation.getCurrentPosition(p => { const f = el.querySelector('#fCfg'); f.querySelector('[name=lat]').value = p.coords.latitude.toFixed(6); f.querySelector('[name=lng]').value = p.coords.longitude.toFixed(6); toast('Ubicación copiada. Pulsa Guardar.'); }, () => toast('No se pudo obtener la ubicación'), { enableHighAccuracy: true, timeout: 10000 });
         return;
       }

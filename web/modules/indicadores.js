@@ -8,6 +8,7 @@ export default {
     const { api, toast, esc } = ctx;
     const hoy = new Date().toLocaleDateString('en-CA', { timeZone: 'Europe/Madrid' });
     const st = { vista: 'resumen', modo: 'mes', mes: hoy.slice(0, 7), semana: hoy, desde: hoy.slice(0, 8) + '01', hasta: hoy, usuario: '', tipo: '', d: null, evo: null, aus: null };
+    if (ctx.subruta === 'ajustes') st.vista = 'ajustes';
 
     const H = v => (Number(v) || 0).toLocaleString('es-ES', { maximumFractionDigits: 1 }) + ' h';
     const P = v => v == null ? '—' : v.toLocaleString('es-ES', { maximumFractionDigits: 1 }) + ' %';
@@ -70,7 +71,7 @@ export default {
         '<div class="ind-ley"><span><i style="background:var(--azul)"></i>En OT ' + H(ot) + '</span><span><i style="background:var(--ambar)"></i>Sin OT ' + H(np) + '</span><span><i style="background:var(--line)"></i>Sin fichar ' + H(libre) + '</span>' + (vend ? '<span><i class="lin"></i>Vendidas ' + H(vend) + '</span>' : '') + '</div></div>';
     }
     // Rosco del tiempo sin OT
-    const COLNP = ['#005898', '#E08A2E', '#12805c', '#8e44ad', '#c62828', '#00AEAE', '#5d6672'];
+    const COLNP = ['#005898', '#E08A2E', '#12805c', '#1B2733', '#c62828', '#00AEAE', '#5d6672'];
     function rosco(np) {
       const e = Object.entries(np).sort((a, b) => b[1] - a[1]), tot = e.reduce((a, x) => a + x[1], 0);
       if (!tot) return '';
@@ -84,7 +85,7 @@ export default {
       if (!puntos.length) return '';
       const id = 'g' + (++uid), W = 360, Hh = 170, pad = 24, bw = (W - pad * 2) / puntos.length, max = Math.max(110, ...puntos.map(p => p.v || 0));
       const y = v => Hh - pad - (v / max) * (Hh - pad * 2);
-      let s = '<svg viewBox="0 0 ' + W + ' ' + Hh + '" class="ind-svg" role="img" aria-label="' + esc(etiqueta) + '"><defs><linearGradient id="' + id + '" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1a7fc4"/><stop offset="1" stop-color="#005898"/></linearGradient></defs>';
+      let s = '<svg viewBox="0 0 ' + W + ' ' + Hh + '" class="ind-svg" role="img" aria-label="' + esc(etiqueta) + '"><defs><linearGradient id="' + id + '" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#005898"/><stop offset="1" stop-color="#005898"/></linearGradient></defs>';
       for (const g of [25, 50, 75, 100]) s += '<line x1="' + pad + '" x2="' + (W - pad) + '" y1="' + y(g) + '" y2="' + y(g) + '" stroke="var(--line)" stroke-width="1"/><text x="' + (pad - 4) + '" y="' + (y(g) + 3) + '" text-anchor="end" class="ind-tx">' + g + '</text>';
       puntos.forEach(p => {
         const i = puntos.indexOf(p), x = pad + i * bw + bw * 0.2, w = bw * 0.6, v = p.v || 0;
@@ -100,7 +101,7 @@ export default {
       const id = 'a' + (++uid), W = 360, Hh = 190, pad = 24, n = puntos.length, max = Math.max(110, ...puntos.map(p => p.v || 0));
       const x = i => pad + (n > 1 ? i * (W - pad * 2) / (n - 1) : (W - pad * 2) / 2), y = v => Hh - pad - (v / max) * (Hh - pad * 2);
       const pts = puntos.map((p, i) => p.v == null ? null : [x(i), y(p.v), p]).filter(Boolean);
-      let s = '<svg viewBox="0 0 ' + W + ' ' + Hh + '" class="ind-svg" role="img" aria-label="Productividad mes a mes"><defs><linearGradient id="' + id + '" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#005898" stop-opacity=".35"/><stop offset="1" stop-color="#005898" stop-opacity="0"/></linearGradient></defs>';
+      let s = '<svg viewBox="0 0 ' + W + ' ' + Hh + '" class="ind-svg" role="img" aria-label="Productividad mes a mes"><defs><linearGradient id="' + id + '" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#005898" stop-opacity=".15"/><stop offset="1" stop-color="#005898" stop-opacity=".15"/></linearGradient></defs>';
       for (const g of [25, 50, 75, 100]) s += '<line x1="' + pad + '" x2="' + (W - pad) + '" y1="' + y(g) + '" y2="' + y(g) + '" stroke="var(--line)"/><text x="' + (pad - 5) + '" y="' + (y(g) + 3) + '" text-anchor="end" class="ind-tx">' + g + '</text>';
       if (pts.length > 1) {
         const linea = pts.map((q, i) => (i ? 'L' : 'M') + q[0] + ' ' + q[1]).join(' ');
@@ -197,8 +198,8 @@ export default {
       h += '<div class="asis-cab"><h3>Vacaciones, bajas y permisos</h3></div><div class="lista"><div class="vbloque"><div class="vig-lim">' +
         '<label>Trabajador<select id="ausU">' + d.mecanicosTodos.map(m => '<option value="' + m.id + '">' + esc(m.nombre) + '</option>').join('') + '</select></label>' +
         '<label>Tipo<select id="ausT">' + Object.entries(TIPOS_AUS).map(([k, t]) => '<option value="' + k + '">' + t + '</option>').join('') + '</select></label>' +
-        '<label>Desde<input type="date" id="ausD" value="' + hoy + '"></label><label>Hasta<input type="date" id="ausH" value="' + hoy + '"></label><label>Nota<input id="ausN" maxlength="200"></label></div><button class="bt pri" data-ausnueva="1">+ Añadir</button></div>' +
-        (st.aus || []).map(a => '<div class="fila"><span>' + (TIPOS_AUS[a.tipo] || '•').split(' ')[0] + '</span><div class="n"><b>' + esc(a.nombre) + '</b><small>' + a.desde.split('-').reverse().join('/') + (a.hasta !== a.desde ? ' → ' + a.hasta.split('-').reverse().join('/') : '') + ' · ' + esc((TIPOS_AUS[a.tipo] || a.tipo).replace(/^\S+ /, '')) + (a.nota ? ' · ' + esc(a.nota) : '') + '</small></div><button class="bt sec" data-ausborrar="' + a.id + '">Quitar</button></div>').join('') + '</div>';
+        '<label>Desde<input type="date" id="ausD" value="' + hoy + '"></label><label>Hasta<input type="date" id="ausH" value="' + hoy + '"></label><label>De (hora, opcional)<input type="time" id="ausHD"></label><label>A (hora)<input type="time" id="ausHH"></label><label>Nota<input id="ausN" maxlength="200"></label></div><button class="bt pri" data-ausnueva="1">+ Añadir</button></div>' +
+        (st.aus || []).map(a => '<div class="fila"><span>' + (TIPOS_AUS[a.tipo] || '•').split(' ')[0] + '</span><div class="n"><b>' + esc(a.nombre) + '</b><small>' + a.desde.split('-').reverse().join('/') + (a.hasta !== a.desde ? ' → ' + a.hasta.split('-').reverse().join('/') : '') + (a.hora_desde ? ' · ' + a.hora_desde + '–' + a.hora_hasta : '') + ' · ' + esc((TIPOS_AUS[a.tipo] || a.tipo).replace(/^\S+ /, '')) + (a.nota ? ' · ' + esc(a.nota) : '') + '</small></div><button class="bt sec" data-ausborrar="' + a.id + '">Quitar</button></div>').join('') + '</div>';
       h += '<div class="fnota">La presencia sale de los turnos de cada trabajador (Jornada → Configuración → horario por turnos), menos festivos y estas ausencias.</div>';
       return h;
     }
@@ -225,7 +226,7 @@ export default {
       }
       if ((t = e.target.closest('[data-enviarinf]'))) { if (!confirm('¿Enviar ahora el informe del mes pasado por correo?')) return; const r = await api('POST', '/api/indicadores/enviar-informe', {}); return toast(r.ok ? 'Enviado a ' + r.para : r.error); }
       if ((t = e.target.closest('[data-ausnueva]'))) {
-        const r = await api('POST', '/api/indicadores/ausencias', { user_id: Number(el.querySelector('#ausU').value), tipo: el.querySelector('#ausT').value, desde: el.querySelector('#ausD').value, hasta: el.querySelector('#ausH').value, nota: el.querySelector('#ausN').value });
+        const r = await api('POST', '/api/indicadores/ausencias', { user_id: Number(el.querySelector('#ausU').value), tipo: el.querySelector('#ausT').value, desde: el.querySelector('#ausD').value, hasta: el.querySelector('#ausH').value, hora_desde: el.querySelector('#ausHD').value, hora_hasta: el.querySelector('#ausHH').value, nota: el.querySelector('#ausN').value });
         toast(r.ok ? 'Añadida' : r.error); return r.ok && cargar();
       }
       if ((t = e.target.closest('[data-ausborrar]'))) { if (!confirm('¿Quitar esta ausencia?')) return; const r = await api('DELETE', '/api/indicadores/ausencias/' + t.dataset.ausborrar); toast(r.ok ? 'Quitada' : r.error); return cargar(); }

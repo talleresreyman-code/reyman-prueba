@@ -15,6 +15,7 @@ import { config } from '../../config.js';
 import { notificar } from '../../push.js';
 import { enviarCorreo } from '../../n8n.js';
 import { VERSION as VERSION_ACUERDO } from '../acuerdo/routes.js';
+import { guardarFlujo, servirArchivo } from '../medios/routes.js';
 
 export const modulo = { id: 'personal', titulo: 'Mi área', icono: 'user', orden: 21, menu: true, permisos: null };
 
@@ -32,6 +33,22 @@ export const FIRMAS = {
   recibi: { t: 'Acuse de recibo ("recibí")', texto: 'Declaro que he recibido este documento.' }
 };
 const MAX_DOC = 12 * 1024 * 1024;
+// Adjuntos de los comunicados (fotos, vídeos y documentos para toda la plantilla)
+const MAX_ADJ = { foto: 25 * 1024 * 1024, doc: 25 * 1024 * 1024, video: 150 * 1024 * 1024 };
+const MAX_ADJ_N = 10;
+const MAX_CORREO_ADJ = 15 * 1024 * 1024; // fotos y documentos van también adjuntos al correo si no pasan de esto en total (los vídeos, nunca)
+const tipoAdj = (mime, nombre) => /^image\//.test(mime) ? 'foto' : /^video\//.test(mime) ? 'video' : (/\.(pdf|docx?|xlsx?|pptx?|odt|ods|odp|txt|csv|zip)$/i.test(nombre) || /^(application\/pdf|text\/plain|text\/csv)$/.test(mime)) ? 'doc' : null;
+const adjPublico = a => ({ id: Number(a.id), tipo: a.tipo, nombre: a.nombre, mime: a.mime, bytes: Number(a.bytes), url: '/api/personal/adjuntos/' + a.id });
+async function adjuntosDe(ids) {
+  const r = {};
+  if (!ids.length) return r;
+  for (const a of await all('SELECT * FROM comunicado_adjuntos WHERE comunicado_id = ANY($1::bigint[]) ORDER BY id', [ids])) (r[String(a.comunicado_id)] = r[String(a.comunicado_id)] || []).push(adjPublico(a));
+  return r;
+}
+// Adjuntos subidos para un comunicado que al final no se envió (más de un día sin comunicado)
+async function limpiarAdjuntosHuerfanos() {
+  for (const a of await all("DELETE FROM comunicado_adjuntos WHERE comunicado_id IS NULL AND created_at < now() - interval '1 day' RETURNING archivo")) if (a.archivo) await fsp.rm(ruta(a.archivo), { force: true }).catch(() => {});
+}
 const CARPETA_OD = 'PERSONAL TRABAJADORES';
 const CORREO_TALLER = 'talleresreyman@gmail.com';
 
@@ -212,6 +229,13 @@ export async function enviarComunicado(tenant, c) {
   }).catch(() => {});
   let enviados = 0, sinCorreo = 0, fallos = 0;
   if (!c.por_correo) return { enviados, sinCorreo, fallos, destinatarios: ds.length };
+  // adjuntos: se nombran en el correo; las fotos y documentos van también adjuntos si no pesan demasiado
+  const adjs = c.tipo === 'comunicado' ? await all('SELECT * FROM comunicado_adjuntos WHERE comunicado_id=$1 ORDER BY id', [c.id]) : [];
+  const adjCorreo = [];
+  const pequeños = adjs.filter(a => a.tipo !== 'video');
+  if (pequeños.length && pequeños.reduce((t, a) => t + Number(a.bytes), 0) <= MAX_CORREO_ADJ) {
+    for (const a of pequeños) { const b = await fsp.readFile(ruta(a.archivo)).catch(() => null); if (b) adjCorreo.push({ nombre: a.nombre, tipo: a.mime, datos: b }); }
+  }
   for (const d of nuevos) {
     const email = String((d.config || {}).email || '').trim();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { sinCorreo++; await q("UPDATE comunicado_destinos SET correo_error='sin correo' WHERE comunicado_id=$1 AND user_id=$2", [c.id, d.user_id]); continue; }
@@ -223,9 +247,12 @@ export async function enviarComunicado(tenant, c) {
         (firma ? '\n\nEste documento **hay que firmarlo**. Entra en la app, pestaña «Mi área», ábrelo, léelo y firma con el dedo. Recibirás la copia firmada en este correo.' : '\n\nLo puedes abrir y descargar cuando quieras en la app, pestaña «Mi área» → Mis documentos.');
       extra = 'Por confidencialidad, el documento no va adjunto: está guardado en tu área personal de la app.';
     }
+    if (adjs.length) cuerpo += '\n\n📎 **' + (adjs.length === 1 ? 'Lleva un archivo' : 'Lleva ' + adjs.length + ' archivos') + '** (' + adjs.map(a => a.nombre).join(', ') + ').' +
+      (adjCorreo.length === adjs.length ? ' Van adjuntos a este correo y también los tienes en la app, pestaña «Mi área».' : ' Ábrelos en la app, pestaña «Mi área»' + (adjCorreo.length ? ' (las fotos y documentos van también adjuntos a este correo).' : '.'));
     const r = await enviarCorreo(tenant, {
       para: email, asunto: '[App ' + tenant.nombre + '] ' + c.titulo, remitente: 'App ' + tenant.nombre,
-      texto: aTextoPlano(cuerpo) + '\n\n--\n' + pieCorreo(tenant, extra), html: correoHtml(tenant, c.titulo, cuerpo, pieCorreo(tenant, extra))
+      texto: aTextoPlano(cuerpo) + '\n\n--\n' + pieCorreo(tenant, extra), html: correoHtml(tenant, c.titulo, cuerpo, pieCorreo(tenant, extra)),
+      ...(adjCorreo.length ? { adjuntos: adjCorreo } : {})
     }).catch(e => ({ ok: false, error: String(e) }));
     if (r.ok) { enviados++; await q('UPDATE comunicado_destinos SET correo_a=$1, correo_en=now(), correo_error=\'\' WHERE comunicado_id=$2 AND user_id=$3', [email, c.id, d.user_id]); }
     else { fallos++; await q('UPDATE comunicado_destinos SET correo_a=$1, correo_error=$2 WHERE comunicado_id=$3 AND user_id=$4', [email, String(r.error || 'error').slice(0, 200), c.id, d.user_id]); }
@@ -235,6 +262,7 @@ export async function enviarComunicado(tenant, c) {
 
 // Cada minuto: comunicados programados cuya hora ya ha llegado
 export async function enviarProgramados() {
+  await limpiarAdjuntosHuerfanos().catch(() => {});
   const cs = await all("SELECT * FROM comunicados WHERE estado='programado' AND programado_para <= now() ORDER BY id LIMIT 5");
   for (const c of cs) {
     const t = await one('SELECT * FROM tenants WHERE id=$1', [c.tenant_id]);
@@ -277,9 +305,10 @@ export function registrar(app) {
       WHERE d.user_id=$1 AND c.tenant_id=$2 AND c.estado='enviado' ORDER BY c.enviado_en DESC, c.id DESC LIMIT 100`, [u, t]);
     const docs = await all('SELECT * FROM personal_docs WHERE tenant_id=$1 AND user_id=$2 AND borrado_en IS NULL ORDER BY created_at DESC', [t, u]);
     const acu = await one('SELECT id, version, created_at FROM acuerdos_uso WHERE tenant_id=$1 AND user_id=$2 ORDER BY id DESC LIMIT 1', [t, u]);
+    const adjs = await adjuntosDe(cs.map(c => c.id));
     return {
       ok: true, gestiona: gestiona(req.user), categorias: CATEGORIAS, firmas: FIRMAS,
-      comunicados: cs.map(c => ({ id: Number(c.id), tipo: c.tipo, titulo: c.titulo, cuerpo: c.cuerpo, enviado: c.enviado_en, leido: c.leido_en, doc_id: c.doc_id ? Number(c.doc_id) : null, autor: c.autor || '' })),
+      comunicados: cs.map(c => ({ id: Number(c.id), tipo: c.tipo, titulo: c.titulo, cuerpo: c.cuerpo, enviado: c.enviado_en, leido: c.leido_en, doc_id: c.doc_id ? Number(c.doc_id) : null, autor: c.autor || '', adjuntos: adjs[String(c.id)] || [] })),
       documentos: docs.map(d => docPublico(d)),
       acuerdo: acu ? { cuando: acu.created_at, vigente: acu.version === VERSION_ACUERDO } : null,
       email: (req.user.config || {}).email || ''
@@ -354,16 +383,63 @@ export function registrar(app) {
       WHERE d.comunicado_id = ANY($1) ORDER BY u.nombre`, [cs.map(c => c.id)]);
     const docs = await all(`SELECT p.*, u.nombre FROM personal_docs p JOIN users u ON u.id=p.user_id WHERE p.tenant_id=$1 AND p.borrado_en IS NULL ORDER BY p.created_at DESC LIMIT 300`, [t]);
     const acu = await all('SELECT DISTINCT ON (user_id) user_id, version, created_at FROM acuerdos_uso WHERE tenant_id=$1 ORDER BY user_id, id DESC', [t]);
+    const adjs = await adjuntosDe(cs.map(c => c.id));
     return {
       ok: true, categorias: CATEGORIAS, firmas: FIRMAS,
       usuarios: us.map(u => ({ id: u.id, nombre: u.nombre, email: (u.config || {}).email || '', acuerdo: (acu.find(a => a.user_id === u.id) || {}).created_at || null })),
       comunicados: cs.map(c => ({
         id: Number(c.id), tipo: c.tipo, titulo: c.titulo, cuerpo: c.cuerpo, estado: c.estado, programado: c.programado_para, enviado: c.enviado_en, para_todos: c.para_todos,
-        por_correo: c.por_correo, autor: c.autor_nombre || 'Administración', total: c.total, leidos: c.leidos,
+        por_correo: c.por_correo, autor: c.autor_nombre || 'Administración', total: c.total, leidos: c.leidos, adjuntos: adjs[String(c.id)] || [],
         destinos: ds.filter(d => String(d.comunicado_id) === String(c.id)).map(d => ({ nombre: d.nombre, leido: d.leido_en, correo: d.correo_en ? d.correo_a : '', error: d.correo_error }))
       })),
       documentos: docs.map(d => docPublico(d, true))
     };
+  });
+
+  // Adjuntos: se suben uno a uno mientras se escribe el comunicado (binario directo) y se enlazan al enviarlo
+  app.addContentTypeParser('application/octet-stream', (req, payload, done) => done(null, payload));
+  app.post('/api/personal/adjuntos', { preHandler: requiere('personal.gestionar'), bodyLimit: MAX_ADJ.video + 1024 }, async (req, reply) => {
+    const qy = req.query || {};
+    const nombre = limpio(qy.nombre).slice(0, 120) || 'archivo';
+    const ct = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+    const mime = String(ct === 'application/octet-stream' ? qy.mime || ct : ct).toLowerCase().slice(0, 100);
+    const tipo = tipoAdj(mime, nombre);
+    if (!tipo) return reply.code(415).send({ ok: false, error: 'Ese tipo de archivo no se puede adjuntar' });
+    if (typeof req.body?.pipe !== 'function') return reply.code(400).send({ ok: false, error: 'No ha llegado el archivo' });
+    const pend = await one('SELECT count(*)::int n FROM comunicado_adjuntos WHERE tenant_id=$1 AND subido_por=$2 AND comunicado_id IS NULL', [req.tenant.id, req.user.id]);
+    if (pend.n >= 30) return reply.code(400).send({ ok: false, error: 'Demasiados archivos pendientes de enviar' });
+    const a = await one('INSERT INTO comunicado_adjuntos(tenant_id,tipo,nombre,mime,subido_por) VALUES ($1,$2,$3,$4,$5) RETURNING *', [req.tenant.id, tipo, nombre, mime, req.user.id]);
+    const ext = (/\.([a-z0-9]{1,5})$/i.exec(nombre) || [, tipo === 'foto' ? 'jpg' : tipo === 'video' ? 'mp4' : 'bin'])[1].toLowerCase();
+    const rel = path.join('comunicados', String(req.tenant.id), new Date().toISOString().slice(0, 7), a.id + '.' + ext);
+    try {
+      const bytes = await guardarFlujo(req.body, ruta(rel), MAX_ADJ[tipo]);
+      if (!bytes) throw new Error('vacio');
+      await q('UPDATE comunicado_adjuntos SET archivo=$1, bytes=$2 WHERE id=$3', [rel, bytes, a.id]);
+      return { ok: true, adjunto: adjPublico({ ...a, bytes }) };
+    } catch (e) {
+      await q('DELETE FROM comunicado_adjuntos WHERE id=$1', [a.id]); await fsp.rm(ruta(rel), { force: true }).catch(() => {});
+      if (e.message === 'demasiado_grande') return reply.code(413).send({ ok: false, error: 'Demasiado grande (máx. ' + Math.round(MAX_ADJ[tipo] / 1048576) + ' MB)' });
+      if (e.message === 'vacio') return reply.code(400).send({ ok: false, error: 'El archivo está vacío' });
+      throw e;
+    }
+  });
+  // Quitar un adjunto antes de enviar el comunicado
+  app.delete('/api/personal/adjuntos/:id', gest, async (req, reply) => {
+    const a = await one('DELETE FROM comunicado_adjuntos WHERE id=$1 AND tenant_id=$2 AND comunicado_id IS NULL RETURNING archivo', [req.params.id, req.tenant.id]);
+    if (!a) return reply.code(404).send({ ok: false, error: 'Ya no se puede quitar' });
+    if (a.archivo) await fsp.rm(ruta(a.archivo), { force: true }).catch(() => {});
+    return { ok: true };
+  });
+  // Ver / descargar un adjunto: quien recibió el comunicado o quien gestiona (?descargar=1 para guardarlo)
+  app.get('/api/personal/adjuntos/:id', logueado, async (req, reply) => {
+    const a = await one('SELECT * FROM comunicado_adjuntos WHERE id=$1 AND tenant_id=$2', [req.params.id, req.tenant.id]);
+    if (!a || !a.archivo) return reply.code(404).send({ ok: false, error: 'No existe' });
+    if (!gestiona(req.user) && !(a.comunicado_id && await one(`SELECT 1 FROM comunicado_destinos d JOIN comunicados c ON c.id=d.comunicado_id WHERE d.comunicado_id=$1 AND d.user_id=$2 AND c.estado='enviado'`, [a.comunicado_id, req.user.id])))
+      return reply.code(404).send({ ok: false, error: 'No existe' });
+    // Solo se abre dentro de la app lo que no puede llevar código (foto, vídeo, PDF, texto); lo demás (SVG, HTML…) se descarga
+    const seguro = /^(image\/(jpeg|png|gif|webp|heic|heif|avif)|video\/[a-z0-9.+-]+|application\/pdf|text\/plain|text\/csv)$/.test(String(a.mime || ''));
+    reply.header('Content-Disposition', ((req.query || {}).descargar || !seguro ? 'attachment' : 'inline') + '; filename="' + a.nombre.replace(/[^\x20-\x7E]/g, '_').replace(/"/g, '') + '"; filename*=UTF-8\'\'' + encodeURIComponent(a.nombre));
+    return servirArchivo(reply, a.archivo, seguro ? a.mime : 'application/octet-stream', req);
   });
 
   // Nuevo comunicado: a todos o a algunos, ahora o programado
@@ -383,7 +459,9 @@ export function registrar(app) {
     const c = await one(`INSERT INTO comunicados(tenant_id,tipo,titulo,cuerpo,autor,para_todos,por_correo,estado,programado_para) VALUES ($1,'comunicado',$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
       [req.tenant.id, titulo, cuerpo, req.user.id, todos, b.correo !== false, prog ? 'programado' : 'enviado', prog]);
     for (const i of ids) await q('INSERT INTO comunicado_destinos(comunicado_id,user_id) VALUES ($1,$2) ON CONFLICT DO NOTHING', [c.id, i]);
-    await auditar(req.tenant.id, req.user.id, 'comunicado_creado', { id: Number(c.id), titulo, destinos: todos ? 'todos' : ids.length, programado: prog });
+    const adj = [...new Set((Array.isArray(b.adjuntos) ? b.adjuntos : []).map(Number).filter(Boolean))].slice(0, MAX_ADJ_N);
+    const nAdj = adj.length ? (await all('UPDATE comunicado_adjuntos SET comunicado_id=$1 WHERE tenant_id=$2 AND comunicado_id IS NULL AND id = ANY($3::bigint[]) RETURNING id', [c.id, req.tenant.id, adj])).length : 0;
+    await auditar(req.tenant.id, req.user.id, 'comunicado_creado', { id: Number(c.id), titulo, destinos: todos ? 'todos' : ids.length, programado: prog, adjuntos: nAdj });
     if (prog) return { ok: true, id: Number(c.id), programado: prog };
     const r = await enviarComunicado(req.tenant, c);
     return { ok: true, id: Number(c.id), ...r };
@@ -398,7 +476,9 @@ export function registrar(app) {
     return { ok: true, ...r };
   });
   app.delete('/api/personal/comunicados/:id', gest, async (req, reply) => {
+    const archivos = await all("SELECT a.archivo FROM comunicado_adjuntos a JOIN comunicados c ON c.id=a.comunicado_id WHERE c.id=$1 AND c.tenant_id=$2 AND c.estado='programado'", [req.params.id, req.tenant.id]);
     const c = await one("DELETE FROM comunicados WHERE id=$1 AND tenant_id=$2 AND estado='programado' RETURNING titulo", [req.params.id, req.tenant.id]);
+    if (c) for (const a of archivos) if (a.archivo) await fsp.rm(ruta(a.archivo), { force: true }).catch(() => {});
     if (!c) return reply.code(400).send({ ok: false, error: 'Solo se pueden borrar los programados que aún no han salido' });
     await auditar(req.tenant.id, req.user.id, 'comunicado_borrado', { titulo: c.titulo });
     return { ok: true };
